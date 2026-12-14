@@ -1,4 +1,5 @@
 {
-  "ext": "js,mjs,json,env",
-  "watch": ["src/", ".env"]
+  "ext": "ts,json,env",
+  "watch": ["src/", ".env"],
+  "exec": "tsx src/server.ts"
 }

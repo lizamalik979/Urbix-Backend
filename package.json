@@ -1,20 +1,25 @@
 {
-  "name": "backend",
+  "name": "urbix-backend",
   "version": "1.0.0",
-  "description": "REST API for the Forever e-commerce platform (Express 5 + MongoDB)",
-  "main": "src/server.js",
+  "description": "REST API for the Urbix e-commerce platform (Express 5 + MongoDB)",
+  "main": "dist/server.js",
   "type": "module",
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "nodemon src/server.js",
-    "migrate:orders": "node src/scripts/migrateOrders.js",
-    "backfill:category-emojis": "node src/scripts/backfillCategoryEmojis.js"
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "start": "node dist/server.js",
+    "dev": "nodemon",
+    "migrate:orders": "node dist/scripts/migrateOrders.js",
+    "migrate:remove-subcategories": "node dist/scripts/removeSubcategories.js",
+    "backfill:category-emojis": "node dist/scripts/backfillCategoryEmojis.js",
+    "backfill": "node dist/scripts/runBackfills.js"
   },
   "author": "Rohansinh vihol",
   "license": "ISC",
   "dependencies": {
+    "basic-ftp": "^6.2.6",
     "bcrypt": "^6.0.0",
-    "cloudinary": "^2.9.0",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
     "dotenv": "^17.3.1",
@@ -22,18 +27,29 @@
     "express-rate-limit": "^8.7.1",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.2.2",
-    "multer": "^2.0.2",
+    "multer": "^2.5.0",
     "nodemailer": "^10.2.1",
     "otplib": "^13.5.0",
     "qrcode": "^1.5.4",
     "razorpay": "^2.9.6",
-    "stripe": "^20.3.1",
     "validator": "^13.15.26"
   },
   "engines": {
     "node": ">=20"
   },
   "devDependencies": {
-    "nodemon": "^3.1.14"
+    "@types/bcrypt": "^6.0.0",
+    "@types/cookie-parser": "^1.4.10",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/multer": "^2.3.0",
+    "@types/node": "^22.20.7",
+    "@types/nodemailer": "^8.0.2",
+    "@types/qrcode": "^1.5.6",
+    "@types/validator": "^13.15.11",
+    "nodemon": "^3.1.14",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
   }
 }
