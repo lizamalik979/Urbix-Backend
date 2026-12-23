@@ -3,26 +3,13 @@ import { Product, type ProductDocument } from "../models/product.model.js"
 import { ApiResponse } from "../utils/ApiResponse.js"
 import { ApiError } from "../utils/ApiError.js"
 import { asyncHandler } from "../utils/asyncHandler.js"
-import { getVariantLabelError, getVariantSizeValue, getVariantStock } from "../utils/variantPricing.js"
+import { getAvailableStock, getVariantLabelError } from "../utils/variantPricing.js"
 import mongoose from "mongoose"
 
 // The label is used as a Mongo path segment (cartData.<id>.<label>), so it must be a real option of the product
 const assertValidVariant = (product: ProductDocument, label: unknown) => {
     const error = getVariantLabelError(product, label);
     if (error) throw new ApiError(400, error);
-};
-
-// Units available for this option: the variant's stock, else per-size stock when tracked, else total stock
-const getAvailableStock = (product: ProductDocument, label: unknown): number => {
-    const total = product.stock !== undefined ? product.stock : 50;
-    const perVariant = getVariantStock(product, label);
-    if (perVariant !== undefined) return Math.min(total, perVariant);
-    const sizeValue = getVariantSizeValue(product, label);
-    if (!sizeValue || !product.sizeStock) return total;
-    // Hydrated documents hold a Map; plain objects (e.g. lean results) hold a record
-    const sizeStock: Map<string, number> | Record<string, number> = product.sizeStock;
-    const perSize = sizeStock instanceof Map ? sizeStock.get(sizeValue) : sizeStock[sizeValue];
-    return perSize !== undefined ? Math.min(total, perSize) : total;
 };
 
 // Atomically add item to cart to prevent race conditions / collisions

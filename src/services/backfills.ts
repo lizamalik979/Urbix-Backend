@@ -6,6 +6,7 @@ import { Order } from '../models/order.model.js';
 import { Payment } from '../models/payment.model.js';
 import { encryptSecret, isEncrypted, hashBackupCode, isHashedCode, openSecret, hasPreviousKeys } from '../utils/secretBox.js';
 import { normalizeBackupCode } from '../utils/totp.js';
+import { productSearchFields, SEARCH_VERSION } from '../utils/productSearch.js';
 
 /**
  * One-off data upgrades for records written by older versions. Each one is idempotent: it only
@@ -185,6 +186,38 @@ export const upgradeLegacyVariants = async (): Promise<number> => {
 };
 
 /**
+ * Fill in (or, after SEARCH_VERSION changes, recompute) the catalogue search fields: products saved before they
+ * existed can't be found by the admin's name / SKU search until this runs. Written on the raw collection so
+ * updatedAt doesn't move, and matched on updatedAt so a concurrent edit (which sets its own fields) wins.
+ * Returns products updated.
+ */
+export const upgradeProductSearchFields = async (): Promise<number> => {
+    const cursor = Product.collection
+        .find({ 'search.v': { $ne: SEARCH_VERSION } }, { projection: { name: 1, 'variants.sku': 1, updatedAt: 1 } })
+        .batchSize(500);
+    let updated = 0;
+    let batch: Parameters<typeof Product.collection.bulkWrite>[0][number][] = [];
+    const flush = async () => {
+        if (batch.length === 0) return;
+        const res = await Product.collection.bulkWrite(batch, { ordered: false });
+        updated += res.modifiedCount;
+        batch = [];
+    };
+    for await (const doc of cursor) {
+        batch.push({
+            updateOne: {
+                filter: { _id: doc._id, updatedAt: doc.updatedAt },
+                update: { $set: { search: productSearchFields(doc.name, doc.variants) } }
+            }
+        });
+        if (batch.length >= 500) await flush();
+    }
+    await flush();
+    await Product.createIndexes();
+    return updated;
+};
+
+/**
  * Webhook events used to expire after 30 days through a TTL index on receivedAt. They are now the
  * permanent audit log, and MongoDB keeps a TTL index even after it leaves the schema, so drop it.
  * Returns 1 when the index was dropped.
@@ -258,6 +291,8 @@ export const runBackfills = async (): Promise<void> => {
         ['2FA secrets & backup codes', upgradeLegacyTwoFactor],
         ['2FA secrets re-encrypted with the current key', rekeyTwoFactorSecrets],
         ['product variants to full records', upgradeLegacyVariants],
+        // After the variants upgrade, so SKUs come from the final records
+        ['product search fields (name & SKU search)', upgradeProductSearchFields],
         ['webhook audit log kept permanently (drop TTL index)', upgradeWebhookEventIndexes]
     ];
     for (const [name, step] of steps) {

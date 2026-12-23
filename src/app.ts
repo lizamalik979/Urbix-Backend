@@ -14,6 +14,7 @@ import reviewRoutes from './routes/review.routes.js'
 import newsletterRoutes from './routes/newsletter.routes.js'
 import uploadRoutes from './routes/upload.routes.js'
 import contentRoutes from './routes/content.routes.js'
+import assistantRoutes from './routes/assistant.routes.js'
 import { checkout } from './controllers/order.controller.js'
 import { paymentWebhook } from './controllers/webhook.controller.js'
 import authUser from './middlewares/auth.js'
@@ -106,6 +107,7 @@ app.use('/api/v1/review', reviewRoutes)
 app.use('/api/v1/newsletter', newsletterRoutes)
 app.use('/api/v1/upload', uploadRoutes)
 app.use('/api/v1/content', contentRoutes)
+app.use('/api/v1/assistant', assistantRoutes)
 
 // 404 Catch-all for undefined routes
 app.use((req, res, next) => {

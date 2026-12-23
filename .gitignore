@@ -68,3 +68,6 @@ desktop.ini
 
 # Local deployment notes
 deploy.md
+
+# Catalogue exports (npm run products:export): real prices and stock, keep them out of git
+exports/

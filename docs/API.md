@@ -214,6 +214,7 @@ interface Product {
   discount: number;           // percent, 0–100
   image: string[];            // image URLs, first one is the main photo
   category: string;           // category NAME (not ID)
+  subCategory: string;        // sub-category NAME within `category`; '' = none
   attributes: ProductAttribute[];
   variantImages: VariantImage[];
   variantPrices: VariantPrice[];
@@ -238,6 +239,19 @@ interface Category {
   slug: string;
   description: string;
   image: string;              // URL (no upload endpoint; paste a URL)
+  emoji: string;
+  subCategories: SubCategory[]; // one level only
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface SubCategory {
+  _id: ID;
+  id: ID;
+  name: string;               // unique within its category (any case)
+  slug: string;               // unique within its category
+  description: string;
+  image: string;
   emoji: string;
   createdAt: string;
   updatedAt: string;
@@ -645,13 +659,16 @@ Also `POST /user/profile` and `POST /user/update-profile` (same handler). Logged
 - Admins can update another user with `PUT /user/profile/:id`, or by adding `"userId"` to the body.
 
 #### `GET /user/all` — list users
-Admin. Query: `role` (`user` | `admin`), `search` (name or email), `page`, `limit`.
+Admin. Query: `role` (`user` | `admin`), `search` (name or email), `page`, `limit` (default 20, max 100). Newest first.
 
 **200** →
 ```json
-{ "users": [User, …], "total": 57, "totalPages": 3, "currentPage": 1, "pageSize": 20 }
+{ "users": [User, …], "total": 57, "totalPages": 3, "currentPage": 1, "pageSize": 20,
+  "counts": { "all": 57, "user": 55, "admin": 2 } }
 ```
-plus `pagination`. Users in this list have no `cartData`.
+plus `pagination` (with `maxPage`). `counts` are per role among the accounts that match `search`; `role` doesn't
+narrow them, so they can label role tabs. `total` is the count for the requested role. Pages past `maxPage`
+(5,000 accounts deep) are a **400**. Users in this list have no `cartData`.
 
 #### `POST /user/create` — create a user with any role
 Admin.
@@ -679,25 +696,90 @@ Admin. **200** → `{}`. You can't delete yourself (`400`) or the super admin (`
 ### 3.4 Products
 
 #### `GET /product/list` — catalogue
-Public.
+Public. Search, filters, sort and paging all run on the server.
 
 | Query | Meaning |
 | --- | --- |
 | `search` | Full-text search (name, description, category); falls back to a partial name match |
+| `searchMode` | `catalog` (signed-in admins only; ignored otherwise): `search` matches product **name or SKU** instead. Every word must start a word of the name or be part of a variant SKU, case-insensitive; a query that is exactly one SKU returns only that product. Ranked best match first (exact SKU, SKU prefix, exact name, name prefix, words in order, the rest; then newest) when `sort` is `relevance` or missing, numbered and legacy pages only |
 | `category` | Category **names**; comma-separate several (`category=Electronics,Furniture`) |
+| `subCategory` | Sub-category **names**; comma-separate several. Usually sent with `category` (`category=Snacks&subCategory=Namkeen`) |
 | `minPrice`, `maxPrice` | Range on the base `price` (before discount) |
 | `bestseller` | `true` / `false` |
-| `sort` | `newest` (default), `oldest`, `low-high` / `price_asc`, `high-low` / `price_desc`. With `search` and no `sort`: best match first |
-| `page`, `limit` | Turns on pagination |
-| `paginate=true` | Pagination with an object payload (see below) |
+| `minRating` | `1`–`5`: average rating at least this. Products without reviews (average `0`) are left out |
+| `minDiscount` | `1`–`100`: on sale by at least this many percent, through the product's `discount` or an active variant's `discountPercent` (`minDiscount=1` = anything on sale) |
+| `minStock`, `maxStock` | Whole numbers ≥ 0: range on total `stock`. `maxStock=0` = out of stock; `minStock=1&maxStock=10` = low stock |
+| `sort` | `newest` (default), `oldest`, `low-high` / `price_asc`, `high-low` / `price_desc`, `name-asc`, `name-desc`, `stock-asc`, `stock-desc`, `discount-desc`. With `search` and no `sort`: best match first (numbered pages only). `relevance`: best match first with `searchMode=catalog`, otherwise the same as no `sort` |
+| `page`, `limit` | Numbered pages (`limit` default 20, max 100) |
+| `paginate=true` | Numbered pages with an object payload (see below) |
+| `cursor`, `limit` | "Load more" pages (see below). Empty `cursor=` for the first page |
+| `withTotal=true` | With `cursor`: also return `pagination.total` |
+
+Every sort ends with `_id`, so products that share a price, name or date keep one order and never repeat or go
+missing between pages.
+
+**Fields.** Each product in the list has only what a product card needs (`ProductCard`, defined in
+`src/utils/productCard.ts`):
+
+- **Main fields:** `_id`, `name`, `description`, `image`, `category`.
+- **Labels:** `subCategory`, `bestseller`.
+- **Price and rating:** `price`, `discount`, `stock`, `ratingAverage`, `ratingCount`, `date`.
+- **Option picker:** `attributes`, `sizes`, `variantPrices`.
+- **`variants`**, each with only `label`, `options`, `status`, `isDefault`, `price`, `mrp`, `stock`, `trackInventory`,
+  `allowBackorder`, `images`, `netWeight` and `netWeightUnit`.
+
+Fields the list leaves out (product `specifications`, variant nutrition, specs, SKU, barcode, tax, cost price and
+dimensions) come from `POST /product/single`. A request with a **signed-in admin's** token gets full `Product`
+documents instead, sent with `Cache-Control: private, no-store`. An invalid or non-admin token isn't an error: it
+gets card fields.
 
 The response shape depends on the paging parameters:
 
-| You send | `data` is | Notes |
+| You send | `data` is | `pagination` |
 | --- | --- | --- |
-| no `page` / `paginate` | `Product[]` | At most 500 products (`PRODUCT_LIST_MAX`). `pagination.truncated: true` when there are more |
-| `page=N` | `Product[]` | `pagination` also has `currentPage`, `pageSize` |
-| `paginate=true` | `{ products, total, totalPages, currentPage, pageSize }` | Plus `pagination` |
+| `page=N` | `ProductCard[]` | `total`, `page`, `limit`, `totalPages`, `hasNextPage`, `currentPage`, `pageSize`, `maxPage` |
+| `paginate=true` | `{ products: ProductCard[], total, totalPages, currentPage, pageSize }` | as for `page` |
+| `cursor=…` | `ProductCard[]` | `limit`, `hasNextPage`, `nextCursor` (`null` on the last page), and `total` with `withTotal=true` |
+| none of these | `ProductCard[]` | **Deprecated.** At most 500 products (`PRODUCT_LIST_MAX`), `truncated: true` when there are more. Sent with a `Deprecation: true` header |
+
+**Numbered pages** stop at `maxPage` = 5,000 products deep ÷ `limit` (`PRODUCT_LIST_MAX_OFFSET`); a later page is a
+**400**. Totals are cached per filter for 60 s (`PRODUCT_COUNT_TTL_MS`); a product write clears the cache on the
+server that handled it.
+
+**Cursor pages** cost the same at any depth and don't count products. Send the returned `nextCursor` back as
+`cursor`, with the same filters and `sort`, until it is `null`. Cursors work with `newest`, `oldest`, the price
+sorts and the name sorts; any other `sort` is a **400**, and so is a cursor from a different sort. With `search`,
+cursor pages follow `sort` (default `newest`), not best match.
+
+```
+GET /product/list?category=Tea&sort=name-asc&limit=30&cursor=
+→ "pagination": { "limit": 30, "hasNextPage": true, "nextCursor": "eyJzIjoi…" }
+GET /product/list?category=Tea&sort=name-asc&limit=30&cursor=eyJzIjoi…
+```
+
+#### `GET /product/:id/edit` — one product for the edit form
+Admin. **200** → the full `Product` (every field the edit form needs), `Cache-Control: no-store`. **400** invalid
+id, **404** not found.
+
+#### `GET /product/stats` — catalogue counts
+Admin. Query: `lowStock` (default 10): the "low stock" threshold.
+
+**200** →
+```json
+{
+  "lowStock": 10,
+  "totals": { "all": 1247, "inStock": 1100, "lowStock": 90, "outOfStock": 57, "onSale": 210, "bestseller": 40 },
+  "byCategory": [
+    { "category": "Tea", "total": 52, "inStock": 40, "lowStock": 8, "outOfStock": 4, "units": 2100,
+      "minPrice": 99, "maxPrice": 999, "preview": [{ "_id": "…", "name": "…", "image": "https://…" }] }
+  ]
+}
+```
+
+`totals` use the same filters as `/product/list` (`minStock`/`maxStock`, `minDiscount=1`, `bestseller=true`), so
+each equals the `total` of the list it opens. `byCategory` has one row per category name products store,
+including names no category has. `minPrice`/`maxPrice` are after the product-wide discount; `preview` is up to
+4 products in name order.
 
 #### `POST /product/single` — one product
 Public. This read uses **POST**.
@@ -717,6 +799,7 @@ Admin. JSON body (up to 100 KB). List fields may be sent as JSON arrays/objects 
 | `name` | text | yes | ≤ 200 |
 | `price` | number | yes, unless `variants` is sent | 0 – 10,000,000. With variants it is replaced by the cheapest variant price |
 | `category` | text | yes | category name, ≤ 100 |
+| `subCategory` | text | no | One of the category's sub-categories (name in any case, or slug); stored as its name. 400 when the category doesn't have it |
 | `description` | text | no | ≤ 5000 |
 | `discount` | number | no | 0–100 |
 | `stock` | integer | no | default 50. Split evenly across sizes when `sizeStock` isn't sent |
@@ -736,7 +819,7 @@ Option names and values **can't contain `.` or `/`, and can't start with `$`** (
 #### `POST /product/update` — edit
 Admin. JSON body.
 
-Send `id` (or `productId`) plus any fields from `/add`. `images`, when sent, **replaces** the whole image list (in order, 1–30); leave it out to keep the current images. `variantImages` links must point at the final image list.
+Send `id` (or `productId`) plus any fields from `/add`. `subCategory: ""` removes the sub-category; changing `category` without sending `subCategory` clears it too. `images`, when sent, **replaces** the whole image list (in order, 1–30); leave it out to keep the current images. `variantImages` links must point at the final image list.
 
 `variants`, when sent, replaces the whole list (`[]` turns them off). Left out, the stored variants are kept,
 minus any whose option value was removed, and their photos are trimmed to the final image list. A product with
@@ -745,6 +828,87 @@ variants rejects a bare `stock` (400): restock by sending `variants` with the ne
 `specifications`, when sent, replaces the whole object (fields left out are cleared; `null` clears them all). Left out, they are kept.
 
 Sending `sizeStock` as `{}` clears per-size stock. **200** → updated `Product`.
+
+#### `POST /product/bulk-upload` — create or update products from a CSV
+Admin. `multipart/form-data` with the CSV in the field **`file`** (≤ 2 MB, ≤ 2000 rows, UTF-8; in Excel use *Save As → CSV UTF-8*).
+Options, as query parameters or form fields: `dryRun=true` validates and reports without writing; `createCategories=true` creates categories the file names that don't exist yet (otherwise they are errors).
+
+- **One row per variant** (pack size / flavour). Rows with the same `handle` (or, without a handle, the same `name`) become one product. Product columns (`name`, `category`, `description`, `images`, `ingredients`, …) are read from the product's first row and may be left blank on the others.
+- A product with option values or a `netWeight` gets variants (MRP, SKU, GST and nutrition live on variants). `option1Name` defaults to `Pack Size` and `option1Value` to `netWeight` + `netWeightUnit` (e.g. `500 g`); up to 3 options. A single row with neither is a **simple product** (price and stock only; variant columns are then rejected).
+- Lists (`images`, `variantImages`, `ingredients`, `benefits`) are separated with `|`. Without any image, the product gets a placeholder (`https://placehold.co/…` with its name) to replace later.
+- `category` may be a category name or slug, in any case. Column names are matched ignoring case and spaces (`Selling Price` works); unknown columns are rejected. Required: `name`, `category`, `sellingPrice`.
+- **Update or create**: a row with a `productId` (written by `/product/bulk-export`) updates that product; without one (or with an id this database doesn't have) it creates a product. New products whose name already exists in the same category are **skipped**, so a file can be uploaded again safely.
+- Updates lay each row over the stored variant with the same options, so fields the CSV has no column for (dimensions, specs, highlights, order limits, warehouse) are kept. Products whose data doesn't change are reported as `unchanged` and not written.
+- **Stale files are refused**: the export's `version` is the product's last update time. If the product changed after the export (an order took stock, another admin edited it), that product is an error: export again and redo the edit.
+- Every product goes through the same validation as `/product/add`; SKUs must be unique in the file and the catalogue. HSN codes that a spreadsheet stripped of their leading 0 (`902`) are read as `0902`; numbers a spreadsheet turned into `8.9E+12` are rejected with a hint.
+- **All or nothing**: if any row has a problem, nothing is written; the writes run in one transaction.
+
+**200** →
+```jsonc
+{
+  "dryRun": false, "rows": 69,
+  "created":   [ { "name": "Premium Basmati Rice", "category": "Staples & Grains", "rows": [2, 3], "variants": 2, "placeholderImages": true, "id": "<id>" } ],
+  "updated":   [ { "name": "Assam CTC Tea", "category": "Drinks", "rows": [26, 27], "id": "<id>", "changes": ["price", "variants", "stock"] } ],
+  "unchanged": [ { "name": "Mustard Oil", "category": "Fats & Oils", "rows": [30], "id": "<id>" } ],
+  "skipped":   [ { "name": "Turmeric Powder", "category": "Spices and Masalas", "rows": [20, 21], "reason": "Already in the catalogue" } ],
+  "categoriesCreated": ["Staples & Grains"],
+  "errors": []
+}
+```
+**400** → nothing was imported. `message` summarises; `errors` lists every problem with its spreadsheet rows (the header is row 1):
+`[{ "rows": [7], "product": "basmati-rice", "message": "sellingPrice: Selling price can't be more than the MRP", "text": "Row 7 (basmati-rice): sellingPrice: …" }]`.
+**409** → a product changed while the import was being written; nothing was imported (when transactions are available). Export again and retry.
+
+#### `GET /product/bulk-export`
+Admin. Downloads `products-<date>.csv`: every product in the upload format, with `productId` and `version`, to edit and upload again. `?category=Drinks,Fats %26 Oils` limits it to some categories.
+Response headers: `X-Export-Count` (products in the file) and `X-Export-Skipped` (products the CSV can't describe without losing data: old per-size products without variants, or more than 3 options; they are left out).
+
+#### `GET /product/bulk-template`
+Admin. Downloads `product-import-template.csv`: every column, with example rows (a product in two pack sizes and one with a single pack).
+
+| Column | Level | Notes |
+| --- | --- | --- |
+| `productId` | product | Filled in by the export: the row then updates that product. Leave blank to create a new product |
+| `version` | product | Filled in by the export (e.g. v1765790430123); don't edit. The update is refused if the product changed after the export |
+| `handle` | product | Groups rows into one product (e.g. "basmati-rice"). Defaults to the name |
+| `name` (required) | product | Product name, up to 200 characters |
+| `category` (required) | product | Category name or slug |
+| `description` | product | Up to 5000 characters |
+| `bestseller` | product | true / false |
+| `discount` | product | Extra discount %, 0-100 (only applies to variants without an MRP) |
+| `images` | product | Image URLs separated by \|. Blank: a placeholder image |
+| `weight` | product | Net weight shown on the product page, e.g. 500 |
+| `weightUnit` | product | g, kg, ml, l or pcs |
+| `servings` | product | e.g. "4-5 people" |
+| `shelfLife` | product | e.g. "6 months from packaging" |
+| `ingredients` | product | Separated by \|, in label order |
+| `benefits` | product | Separated by \| |
+| `option1Name` | variant | Defaults to "Pack Size" |
+| `option1Value` | variant | e.g. "500 g". Defaults to netWeight + netWeightUnit. No "." or "/" |
+| `option2Name` | variant | Optional second option, e.g. "Flavour" |
+| `option2Value` | variant | e.g. "Masala" |
+| `option3Name` | variant | Optional third option |
+| `option3Value` | variant |  |
+| `sku` | variant | Unique across the catalogue |
+| `barcode` | variant | 8, 12, 13 or 14 digit EAN/UPC |
+| `sellingPrice` (required) | variant | Price the shopper pays (INR) |
+| `mrp` | variant | MRP (INR), at least the selling price |
+| `costPrice` | variant | Your cost (INR), not shown to shoppers |
+| `gstRate` | variant | 0, 5, 12, 18 or 28 |
+| `hsnCode` | variant | 4 to 8 digits |
+| `stock` | variant | Whole number. Default 0 |
+| `netWeight` | variant | Pack weight, e.g. 500 |
+| `netWeightUnit` | variant | g, kg, ml, l or pcs |
+| `variantImages` | variant | This variant's photos, separated by \|. They may differ from the product's images. Blank: the product's first image |
+| `isDefault` | variant | true on the variant shown first. Default: the first row |
+| `status` | variant | active (default), draft or hidden |
+| `energyKcal` | variant | Per 100 g / 100 ml |
+| `protein` | variant | g per 100 g |
+| `carbohydrates` | variant | g per 100 g |
+| `sugar` | variant | g per 100 g |
+| `fat` | variant | g per 100 g |
+| `saturatedFat` | variant | g per 100 g |
+| `sodium` | variant | mg per 100 g |
 
 #### `POST /product/discount`
 Admin.
@@ -782,9 +946,43 @@ Admin. Product dashboard data:
 }
 ```
 
+#### `GET /product/:id/marketing?range=7d|30d|90d|12m|all`
+Admin. The product's marketing analysis report, for one period (default `30d`) compared with the equal period
+before it (`previous` is `null` for `all`). Days, weekdays and hours are in `REPORT_TIME_ZONE` (default
+`Asia/Kolkata`). Cached for 60 s per product and range; `&refresh=1` skips the cache.
+
+"Sold" means paid, or delivered cash on delivery, and not fully refunded. Revenue is this product's lines at the
+price paid. An order's `discountAmount` is shared out over its lines by value. "Abandoned" means a checkout that
+was never paid and was closed by the system (the payment window expired).
+
+```jsonc
+{
+  "generatedAt", "range", "timeZone",
+  "period": { "start", "end", "previousStart", "bucket": "day | week | month", "days" },
+  "product": { "_id", "name", "image", "category", "price", "discount", "effectivePrice", "stock", "bestseller", "createdAt" },
+  "kpis": {
+    "current":  { "checkouts", "paidOrders", "unitsSold", "revenue", "abandoned", "awaitingPayment", "cancelledAfterPayment",
+                  "refunded", "delivered", "buyers", "couponOrders", "discountGiven", "avgBasketValue", "avgUnitsPerOrder" },
+    "previous": { … } | null
+  },
+  "funnel": { "wishlisted", "inCarts", "cartUnits",   // live counts (now)
+              "checkouts", "paid", "delivered" },     // the period
+  "series": [ { "key": "2026-12-14", "revenue", "units", "orders" } ],   // every bucket, zero-filled
+  "geography": { "states": [ { "name", "revenue", "units", "orders" } ], "cities": [ … ] },   // top 8 by revenue
+  "coupons": [ { "code", "orders", "revenue", "discount" } ],                                // top 6
+  "pricePoints": [ { "price", "units", "revenue", "orders" } ],                              // price paid, ascending
+  "timing": { "weekday": [ { "orders", "units" } × 7, Monday first ], "hour": [ … × 24 ] },
+  "crossSell": [ { "productId", "name", "image", "orders", "units" } ],                       // top 5 bought together
+  "customers": { "buyers", "newToStore", "returning", "buyersAllTime", "repeatBuyersAllTime" },
+  "reviews": { "current": { "count", "average", "positive", "negative" }, "previous": { … } | null, "allTime": { "count", "average" } },
+  "category": { "name", "rank" /* null if no sales */, "sellers", "products", "productRevenue", "categoryRevenue", "share" },
+  "inventory": { "stock", "dailyVelocity", "daysOfCover" /* null when nothing sold */ }
+}
+```
+
 ### 3.5 Categories
 
-Categories are a flat list: there are no sub-categories. Products store the category **name** as text, not an ID. Use the category `name` when creating products and filtering the catalogue.
+Each category can have **sub-categories**, one level deep (Snacks → Namkeen, Chips & Crisps). They are returned inside the category as `subCategories`. Products store the category **name** and the sub-category **name** as text (`category`, `subCategory`), not IDs. Use those names when creating products and filtering the catalogue.
 
 #### `GET /category` (alias `GET /category/list`)
 Public.
@@ -812,7 +1010,28 @@ Admin.
 Admin. Any of the fields above. **Renaming a category also renames it on every product** that used the old name (the message says how many products moved). **200** → `Category`.
 
 #### `DELETE /category/:id` (alias `POST /category/delete` with `{ "id" }`)
-Admin. Refused (`400`) while any product uses the category. **200** → `{ "id": "<id>" }`.
+Admin. Refused (`400`) while any product uses the category. Its sub-categories go with it. **200** → `{ "id": "<id>" }`.
+
+#### `GET /category/:id/subcategories`
+Public. **200** → `SubCategory[]`, sorted by name. **404** unknown category.
+
+#### `GET /category/:id/subcategories/:subId`
+Public. **200** → `SubCategory`. **404** unknown category, or the sub-category isn't in it.
+
+#### `POST /category/:id/subcategories`
+Admin.
+
+```json
+{ "name": "Namkeen", "slug": "namkeen", "description": "", "image": "https://…", "emoji": "🥨" }
+```
+
+Only `name` is required; `slug` is made from the name. **201** → the new `SubCategory`. **409** the category already has a sub-category with that name or slug.
+
+#### `PUT /category/:id/subcategories/:subId`
+Admin. Any of the fields above. **Renaming a sub-category also renames it on every product** of the category that used the old name (the message says how many moved). **200** → `SubCategory`. **409** name or slug taken by another sub-category of the category.
+
+#### `DELETE /category/:id/subcategories/:subId`
+Admin. Refused (`400`) while any product uses the sub-category. **200** → `{ "id": "<subId>", "categoryId": "<id>" }`.
 
 ### 3.6 Cart
 
@@ -1245,11 +1464,13 @@ Get category names from `GET /category` for the category dropdown.
 | --- | --- |
 | Login | `POST /user/admin`, `POST /user/2fa/verify-login` |
 | Dashboard | `GET /order/dashboard` |
-| Products list | `GET /product/list?page=` |
-| Add / edit product | `GET /category`, `POST /product/add`, `POST /product/update`, `POST /product/single` |
+| Products list | `GET /product/list?page=&limit=&sort=&search=&searchMode=catalog&category=&minStock=&maxStock=…`, `GET /product/stats` (quick-view counts) |
+| Add / edit product | `GET /category`, `GET /product/:id/edit`, `POST /product/add`, `POST /product/update` |
 | Discount, delete | `POST /product/discount`, `POST /product/remove` |
+| Bulk export / import (CSV) | `GET /product/bulk-export`, `GET /product/bulk-template`, `POST /product/bulk-upload` (`?dryRun=true` first to preview) |
 | Product insights | `GET /product/insights/:id` |
-| Categories | `GET /category`, `POST /category`, `PUT /category/:id`, `DELETE /category/:id` |
+| Product marketing report | `GET /product/:id/marketing?range=` |
+| Categories | `GET /category`, `GET /product/stats` (counts per category), `GET /product/list?category=&cursor=` (a category's products), `POST /category`, `PUT /category/:id`, `DELETE /category/:id` |
 | Orders | `GET /order/list`, `POST /order/status`, `POST /order/delete` |
 | Transactions | `GET /payment/list`, `GET /payment/:id` |
 | Reviews | `GET /review/admin/list`, `POST /review/admin/update-status`, `POST /review/delete` |
@@ -1276,7 +1497,7 @@ Get category names from `GET /category` for the category dropdown.
 12. **Admin-panel tokens expire after 24 hours** and there is no refresh. Handle `401` globally.
 13. **Product option values can't contain `.` or `/`, or start with `$`.** Validate this in the product form.
 14. **A blocked CORS origin looks like a network error** in the browser. Check the backend's `FRONTEND_URL`, `ADMIN_URL` and `CORS_ORIGINS` first.
-15. **`/product/list` without `page` returns at most 500 products.** Use `page` and `limit` for collection pages.
+15. **`/product/list` without `page` or `cursor` is deprecated** and returns at most 500 products. Use `page` and `limit` for numbered pages, or `cursor` for "load more".
 16. **New reviews don't show up publicly** until they are approved. Use `/review/my-review/:productId` to show the user their pending review.
 
 ---

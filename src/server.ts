@@ -9,6 +9,8 @@ import { logger } from "./utils/logger.js";
 import { runBackfills } from "./services/backfills.js";
 import { isMediaStorageConfigured } from "./utils/mediaStorage.js";
 import { isMailConfigured } from "./utils/mailService.js";
+import { assistantConfig, assistantUnavailableReason } from "./services/assistant/config.js";
+import { runEmbeddingSync } from "./services/assistant/embeddingSync.js";
 
 // Ignore filter keys that aren't in the schema instead of passing them to MongoDB
 mongoose.set("strictQuery", true);
@@ -41,6 +43,11 @@ if (!isMediaStorageConfigured()) {
   console.warn("[config] FTP_HOST / FTP_USER / FTP_PASSWORD / MEDIA_PUBLIC_URL not set: product image uploads are disabled");
 }
 
+const assistantOff = assistantUnavailableReason();
+if (assistantOff) {
+  console.warn(`[config] ${assistantOff}: the shopping assistant (/api/v1/assistant) is switched off`);
+}
+
 const port = process.env.PORT || 4000;
 
 // One-off upgrades of older records (idempotent, cheap once done); never blocks requests
@@ -66,6 +73,11 @@ if (process.env.VERCEL) {
       setInterval(runJobs, 5 * 60 * 1000).unref();
       runJobs();
       startBackfills();
+      // Shopping assistant: re-embed changed products for meaning-based search (job-locked like the above)
+      const embedMinutes = Number(process.env.ASSISTANT_EMBED_SYNC_MINUTES ?? 30);
+      if (!assistantOff && assistantConfig.vectorSearch && embedMinutes > 0) {
+        setInterval(runEmbeddingSync, embedMinutes * 60 * 1000).unref();
+      }
     })
     .catch((err) => {
       console.error("MongoDB connection failed:", err.message);

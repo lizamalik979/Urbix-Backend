@@ -203,9 +203,12 @@ paymentSchema.set('toJSON', {
     }
 });
 
-paymentSchema.index({ orderId: 1, createdAt: -1 });
-paymentSchema.index({ userId: 1, createdAt: -1 });
-paymentSchema.index({ status: 1, createdAt: -1 });
+// Lists sort newest first with _id as the tiebreaker, so these indexes end with _id too. They supersede the
+// same indexes without _id, which can be dropped once these exist.
+paymentSchema.index({ createdAt: -1, _id: -1 });
+paymentSchema.index({ orderId: 1, createdAt: -1, _id: -1 });
+paymentSchema.index({ userId: 1, createdAt: -1, _id: -1 });
+paymentSchema.index({ status: 1, createdAt: -1, _id: -1 });
 paymentSchema.index({ paymentProvider: 1, status: 1 });
 paymentSchema.index({ razorpayOrderId: 1 }, { unique: true, partialFilterExpression: { razorpayOrderId: { $type: 'string' } } });
 paymentSchema.index({ razorpayPaymentId: 1 }, { partialFilterExpression: { razorpayPaymentId: { $type: 'string' } } });
