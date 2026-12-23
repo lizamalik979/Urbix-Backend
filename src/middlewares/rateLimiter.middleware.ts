@@ -243,3 +243,22 @@ export const paymentVerifyLimiter = makeLimiter({
     message: "Too many payment verification attempts. Please wait a few minutes and try again.",
     keyGenerator: accountKey
 });
+
+// ---------- shopping assistant ----------
+// Every message costs a model call: limit per signed-in shopper, else per IP. Run after optionalUser.
+export const assistantChatLimiter = makeLimiter({
+    name: 'assistant-chat',
+    windowMs: 10 * 60 * 1000,
+    limit: Math.max(1, Number(process.env.ASSISTANT_RATE_LIMIT) || 40),
+    message: "You're sending messages very quickly. Please wait a few minutes and try again.",
+    keyGenerator: (req: Request) => (req.user?.id ? `u:${req.user.id}` : `ip:${ipKey(req)}`)
+});
+
+// New chats per IP (each guest chat has its own message allowance)
+export const assistantSessionLimiter = makeLimiter({
+    name: 'assistant-session',
+    windowMs: 60 * 60 * 1000,
+    limit: 30,
+    message: "Too many new chats from this network. Please try again later.",
+    keyGenerator: ipKey
+});

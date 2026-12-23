@@ -64,7 +64,7 @@ export const reconcileRazorpayPayments = async (
         razorpayOrderId: /^order_/,
         createdAt: { $lte: new Date(now - RECONCILE_MIN_AGE_MS), $gte: new Date(now - RECONCILE_MAX_AGE_MS) },
         $or: [{ lastReconciledAt: null }, { lastReconciledAt: { $lte: new Date(now - RECONCILE_RECHECK_MS) } }]
-    }).sort({ lastReconciledAt: 1, createdAt: 1 }).limit(limit);
+    }).sort({ lastReconciledAt: 1, createdAt: 1, _id: 1 }).limit(limit);
 
     let checked = 0;
     let settled = 0;
@@ -88,7 +88,7 @@ export const reconcileRazorpayPayments = async (
 
 /** Before cancelling an expired order: true if Razorpay says it has been paid (it is then settled). */
 const paidAtGateway = async (orderId: Types.ObjectId): Promise<boolean> => {
-    const record = await Payment.findOne({ orderId }).sort({ createdAt: -1 });
+    const record = await Payment.findOne({ orderId }).sort({ createdAt: -1, _id: -1 });
     if (!record || !isRazorpayConfigured() || !isGatewayOrderId(record.razorpayOrderId)) return false;
     const outcome = await reconcileRazorpayRecord(record);
     return outcome?.kind === 'succeeded' || outcome?.kind === 'duplicate_payment';

@@ -1,4 +1,6 @@
 import mongoose, { type HydratedDocumentFromSchema } from 'mongoose'
+import { clearProductListCache } from '../services/productListCache.js'
+import { productSearchFields } from '../utils/productSearch.js'
 
 const attributeSchema = new mongoose.Schema({
    name: { type: String, required: true, trim: true },
@@ -137,6 +139,8 @@ const productSchema = new mongoose.Schema({
    price: { type: Number, required: true, min: 0, index: true },
    image: { type: Array, required: true },
    category: { type: String, required: true, index: true },
+   // Sub-category NAME within `category` ('' = none); see Category.subCategories
+   subCategory: { type: String, trim: true, default: '' },
    // Dynamic attributes array replacing static apparel sizes
    attributes: {
       type: [attributeSchema],
@@ -170,18 +174,53 @@ const productSchema = new mongoose.Schema({
    date: { type: Number, required: true, index: true },
    discount: { type: Number, default: 0, min: 0, max: 100 },
    ratingAverage: { type: Number, default: 0, min: 0, max: 5 },
-   ratingCount: { type: Number, default: 0 }
+   ratingCount: { type: Number, default: 0 },
+   // Derived from name and variant SKUs for the admin's catalogue search (utils/productSearch.ts). Set by the
+   // pre-validate hook below; never sent to clients.
+   search: {
+      type: new mongoose.Schema({
+         v: { type: Number, default: 0 },
+         name: { type: String, default: '' },
+         tokens: { type: [String], default: [] },
+         skus: { type: [String], default: [] },
+         skuText: { type: String, default: '' }
+      }, { _id: false }),
+      select: false
+   }
 }, { timestamps: true })
+
+// Create, save and insertMany all validate first, so every write of a whole document refreshes `search`.
+// updateOne / updateMany that change the name or SKUs must set it themselves (services/productImport.ts).
+productSchema.pre('validate', function () {
+   this.set('search', productSearchFields(this.name, this.variants))
+})
 
 // Text index for full-text search
 productSchema.index({ name: 'text', description: 'text', category: 'text' })
 
-// Compound index for category and price range queries
-productSchema.index({ category: 1, price: 1 })
+// List sorts end with _id (see PRODUCT_SORTS), so these indexes do too: they serve the sort without an
+// in-memory SORT stage. They supersede date_-1 and category_1_price_1, which can be dropped once these exist.
+productSchema.index({ date: -1, _id: -1 })
+productSchema.index({ price: 1, _id: 1 })
+productSchema.index({ category: 1, date: -1, _id: -1 })
+productSchema.index({ category: 1, price: 1, _id: 1 })
+productSchema.index({ bestseller: 1, date: -1, _id: -1 })
+productSchema.index({ category: 1, subCategory: 1 })
 productSchema.index({ "attributes.name": 1, "attributes.values": 1 })
-productSchema.index({ date: -1 })
 // SKU lookups for the catalogue-wide uniqueness check
 productSchema.index({ "variants.sku": 1 })
+// Catalogue search: prefix match on name words, exact / partial match on SKUs (utils/productSearch.ts)
+productSchema.index({ "search.tokens": 1 })
+productSchema.index({ "search.skus": 1 })
+productSchema.index({ "search.skuText": 1 })
+
+// Any write can change list counts: drop this process's cached counts (services/productListCache.ts)
+productSchema.post('save', () => clearProductListCache())
+productSchema.post('insertMany', () => clearProductListCache())
+productSchema.post('bulkWrite', () => clearProductListCache())
+for (const op of ['updateOne', 'updateMany', 'deleteOne', 'deleteMany', 'findOneAndUpdate', 'findOneAndDelete', 'findOneAndReplace', 'replaceOne'] as const) {
+   productSchema.post(op, () => clearProductListCache())
+}
 
 export const Product = mongoose.model('Product',productSchema)
 export type ProductDocument = HydratedDocumentFromSchema<typeof productSchema>

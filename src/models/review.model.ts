@@ -126,7 +126,8 @@ const reviewSchema = new mongoose.Schema({
 
 // Prevent duplicate reviews from the same user for the same product
 reviewSchema.index({ productId: 1, userId: 1 }, { unique: true });
-reviewSchema.index({ productId: 1, createdAt: -1 });
+// Ends with _id to match the newest-first sort's tiebreaker (supersedes productId_1_createdAt_-1)
+reviewSchema.index({ productId: 1, createdAt: -1, _id: -1 });
 reviewSchema.index({ productId: 1, status: 1 });
 
 reviewSchema.post("save", async function() {

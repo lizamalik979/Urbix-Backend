@@ -5,6 +5,7 @@ import { ApiError } from '../utils/ApiError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import mongoose from 'mongoose';
 import { escapeRegex } from '../utils/validate.js';
+import { conflictingSubCategory } from '../utils/subCategories.js';
 
 // Optional text field from the request body: undefined when absent, 400 when not text
 const optionalText = (value: unknown, field: string, max: number): string | undefined => {
@@ -33,7 +34,7 @@ export const listCategories = asyncHandler(async (req, res) => {
         filter.$or = [{ name: regex }, { slug: regex }, { description: regex }];
     }
 
-    const categories = await Category.find(filter).sort({ name: 1 });
+    const categories = await Category.find(filter).sort({ name: 1, _id: 1 });
 
     res.status(200).json(
         new ApiResponse(200, categories, "Categories fetched successfully")
@@ -203,5 +204,171 @@ export const deleteCategory = asyncHandler(async (req, res) => {
 
     res.status(200).json(
         new ApiResponse(200, { id: category._id }, `Category '${category.name}' deleted successfully`)
+    );
+});
+
+// ---------------------------------------------------------------------------------------------
+// Sub-categories: one level below a category, stored in its `subCategories` list.
+// Products link to one by NAME in `subCategory` (alongside the category name in `category`).
+// ---------------------------------------------------------------------------------------------
+
+const loadCategory = async (id: unknown) => {
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+        throw new ApiError(400, "Invalid Category ID");
+    }
+    const category = await Category.findById(id);
+    if (!category) {
+        throw new ApiError(404, "Category not found");
+    }
+    return category;
+};
+
+const loadSubCategory = async (categoryId: unknown, subId: unknown) => {
+    const category = await loadCategory(categoryId);
+    if (typeof subId !== 'string' || !mongoose.isValidObjectId(subId)) {
+        throw new ApiError(400, "Invalid Sub-category ID");
+    }
+    const sub = category.subCategories.id(subId);
+    if (!sub) {
+        throw new ApiError(404, "Sub-category not found in this category");
+    }
+    return { category, sub };
+};
+
+/**
+ * Public Read: List a Category's Sub-categories
+ * GET /api/v1/category/:id/subcategories
+ */
+export const listSubCategories = asyncHandler(async (req, res) => {
+    const category = await loadCategory(req.params.id);
+    const subs = [...category.subCategories].sort((a, b) => a.name.localeCompare(b.name));
+
+    res.status(200).json(
+        new ApiResponse(200, subs, "Sub-categories fetched successfully")
+    );
+});
+
+/**
+ * Public Read: Single Sub-category
+ * GET /api/v1/category/:id/subcategories/:subId
+ */
+export const getSubCategoryById = asyncHandler(async (req, res) => {
+    const { sub } = await loadSubCategory(req.params.id, req.params.subId);
+
+    res.status(200).json(
+        new ApiResponse(200, sub, "Sub-category fetched successfully")
+    );
+});
+
+/**
+ * Admin ONLY: Add a Sub-category to a Category
+ * POST /api/v1/category/:id/subcategories
+ */
+export const createSubCategory = asyncHandler(async (req, res) => {
+    const body = req.body || {};
+    const name = optionalText(body.name, 'name', 100);
+    const providedSlug = optionalText(body.slug, 'slug', 120);
+    const description = optionalText(body.description, 'description', 500) ?? '';
+    const image = optionalText(body.image, 'image', 1000) ?? '';
+    const emoji = optionalText(body.emoji, 'emoji', 16) ?? '';
+
+    if (!name) {
+        throw new ApiError(400, "Sub-category name is required");
+    }
+    const slug = slugify(providedSlug || name);
+    if (!slug) {
+        throw new ApiError(400, "Valid sub-category slug could not be generated");
+    }
+
+    const category = await loadCategory(req.params.id);
+    const clash = conflictingSubCategory(category.subCategories, { name, slug });
+    if (clash) {
+        throw new ApiError(409, `'${category.name}' already has a sub-category '${clash.name}' with that name or slug.`);
+    }
+
+    category.subCategories.push({ name, slug, description, image, emoji });
+    await category.save();
+    const created = category.subCategories[category.subCategories.length - 1];
+
+    res.status(201).json(
+        new ApiResponse(201, created, "Sub-category created successfully")
+    );
+});
+
+/**
+ * Admin ONLY: Update a Sub-category
+ * PUT /api/v1/category/:id/subcategories/:subId
+ * Renaming it also renames it on every product of the category that used the old name.
+ */
+export const updateSubCategory = asyncHandler(async (req, res) => {
+    const body = req.body || {};
+    const name = optionalText(body.name, 'name', 100);
+    const providedSlug = optionalText(body.slug, 'slug', 120);
+    const description = optionalText(body.description, 'description', 500);
+    const image = optionalText(body.image, 'image', 1000);
+    const emoji = optionalText(body.emoji, 'emoji', 16);
+
+    const { category, sub } = await loadSubCategory(req.params.id, req.params.subId);
+    const newSlug = providedSlug ? slugify(providedSlug) : undefined;
+    if (providedSlug && !newSlug) {
+        throw new ApiError(400, "Valid sub-category slug could not be generated");
+    }
+
+    const clash = conflictingSubCategory(category.subCategories, { name: name || undefined, slug: newSlug }, String(sub._id));
+    if (clash) {
+        throw new ApiError(409, `'${category.name}' already has a sub-category '${clash.name}' with that name or slug.`);
+    }
+
+    const oldName = sub.name;
+    if (name) sub.name = name;
+    if (newSlug) sub.slug = newSlug;
+    if (description !== undefined) sub.description = description;
+    if (image !== undefined) sub.image = image;
+    if (emoji !== undefined) sub.emoji = emoji;
+
+    await category.save();
+
+    // Products store the sub-category name as text, so a rename is cascaded
+    let movedProducts = 0;
+    if (name && name !== oldName) {
+        const renamed = await Product.updateMany(
+            { category: category.name, subCategory: oldName },
+            { $set: { subCategory: sub.name } }
+        );
+        movedProducts = renamed.modifiedCount || 0;
+    }
+
+    res.status(200).json(
+        new ApiResponse(
+            200,
+            sub,
+            movedProducts > 0
+                ? `Sub-category updated successfully. ${movedProducts} product(s) moved to the new name.`
+                : "Sub-category updated successfully"
+        )
+    );
+});
+
+/**
+ * Admin ONLY: Remove a Sub-category
+ * DELETE /api/v1/category/:id/subcategories/:subId
+ * Refused while products are linked to it.
+ */
+export const deleteSubCategory = asyncHandler(async (req, res) => {
+    const { category, sub } = await loadSubCategory(req.params.id, req.params.subId);
+
+    const linkedProductsCount = await Product.countDocuments({ category: category.name, subCategory: sub.name });
+    if (linkedProductsCount > 0) {
+        throw new ApiError(
+            400,
+            `Cannot delete sub-category '${sub.name}': ${linkedProductsCount} product(s) are linked to it. Please move or delete those products first.`
+        );
+    }
+
+    category.subCategories.pull(sub._id);
+    await category.save();
+
+    res.status(200).json(
+        new ApiResponse(200, { id: sub._id, categoryId: category._id }, `Sub-category '${sub.name}' deleted successfully`)
     );
 });

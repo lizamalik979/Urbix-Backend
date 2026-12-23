@@ -161,6 +161,8 @@ const categoryFields = {
 export const categoryCreateBody = validateBody({ name: v.string({ required: true, max: 100 }), ...categoryFields });
 export const categoryUpdateBody = validateBody({ id: v.objectId(), name: v.string({ max: 100 }), ...categoryFields });
 export const categoryDeleteBody = validateBody({ id: v.objectId() });
+export const subCategoryCreateBody = validateBody({ name: v.string({ required: true, max: 100 }), ...categoryFields });
+export const subCategoryUpdateBody = validateBody({ name: v.string({ max: 100 }), ...categoryFields });
 
 // ---------- products (add/update bodies are validated in the controller) ----------
 export const productIdBody = validateBody({ id: v.objectId(), productId: v.objectId() });

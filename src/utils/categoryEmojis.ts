@@ -43,5 +43,10 @@ export const DEFAULT_CATEGORY_EMOJIS = {
     'chocolates': '🍫',
     'indian-sweets': '🍮',
     'candies-gums': '🍬',
-    'gift-hampers': '🎁'
+    'gift-hampers': '🎁',
+
+    // Broad categories used by the dummy food catalogue (samples/dummy-food-products.csv)
+    'staples-grains': '🌾',
+    'breakfast-spreads': '🥣',
+    'biscuits-bakery': '🍪'
 };

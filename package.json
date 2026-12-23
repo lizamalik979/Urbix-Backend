@@ -13,11 +13,18 @@
     "migrate:orders": "node dist/scripts/migrateOrders.js",
     "migrate:remove-subcategories": "node dist/scripts/removeSubcategories.js",
     "backfill:category-emojis": "node dist/scripts/backfillCategoryEmojis.js",
-    "backfill": "node dist/scripts/runBackfills.js"
+    "backfill": "node dist/scripts/runBackfills.js",
+    "seed:dummy-food": "tsx src/scripts/seedDummyFood.ts",
+    "seed:dummy-activity": "tsx src/scripts/seedDummyActivity.ts",
+    "catalog:generate": "tsx src/scripts/generateDummyCatalog.ts",
+    "products:export": "tsx src/scripts/productsCsv.ts export",
+    "products:import": "tsx src/scripts/productsCsv.ts import",
+    "assistant": "tsx src/scripts/assistant.ts"
   },
   "author": "Rohansinh vihol",
   "license": "ISC",
   "dependencies": {
+    "@google/genai": "^3.11.1",
     "basic-ftp": "^6.2.6",
     "bcrypt": "^6.0.0",
     "cookie-parser": "^1.4.7",

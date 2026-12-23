@@ -333,9 +333,12 @@ orderSchema.virtual('payments', {
 });
 
 // Compound & Performance Indexes
-orderSchema.index({ userId: 1, createdAt: -1 });
-orderSchema.index({ fulfillmentStatus: 1, createdAt: -1 });
-orderSchema.index({ paymentStatus: 1, createdAt: -1 });
+// Lists sort newest first with _id as the tiebreaker, so these indexes end with _id too. They supersede the
+// same indexes without _id, which can be dropped once these exist.
+orderSchema.index({ createdAt: -1, _id: -1 });
+orderSchema.index({ userId: 1, createdAt: -1, _id: -1 });
+orderSchema.index({ fulfillmentStatus: 1, createdAt: -1, _id: -1 });
+orderSchema.index({ paymentStatus: 1, createdAt: -1, _id: -1 });
 orderSchema.index({ 'items.productId': 1 });
 orderSchema.index({ razorpayOrderId: 1 }, { unique: true, partialFilterExpression: { razorpayOrderId: { $type: 'string' } } });
 orderSchema.index({ orderNumber: 1 }, { name: 'orderNumber_legacy', partialFilterExpression: { orderNumber: { $type: 'string' } } });

@@ -101,6 +101,8 @@ const userSchema = new mongoose.Schema({
 // (Older databases have a plain unique email_1 index; services/backfills.ts replaces it.)
 userSchema.index({ email: 1 }, { unique: true, partialFilterExpression: { email: { $type: 'string' } } })
 userSchema.index({ mobile: 1 }, { unique: true, partialFilterExpression: { mobile: { $type: 'string' } } })
+// The admin user list: newest first, _id as the tiebreaker
+userSchema.index({ createdAt: -1, _id: -1 })
 
 userSchema.pre("save", async function(){
     // Errors must propagate: swallowing them would save the plaintext password

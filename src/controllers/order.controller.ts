@@ -1,4 +1,5 @@
 import type { Request, Response } from 'express';
+import { DELIVERY_POLICY } from '../constant.js';
 import { Order, ORDER_FULFILLMENT_STATUSES, ORDER_PAYMENT_STATUSES, ORDER_STAGES, ORDER_TRANSITIONS, toPublicOrder, type OrderDocument, type OrderFulfillmentStatus } from "../models/order.model.js";
 import { Payment, toPublicPayment, type PaymentDocument } from "../models/payment.model.js";
 import { User } from "../models/user.model.js";
@@ -76,8 +77,7 @@ const asMongoError = (err: unknown): MongoLikeError =>
 
 // Delivery: a flat fee, waived once the items come to the free-delivery threshold (both in rupees).
 // The storefront reads both from GET /order/delivery.
-const deliveryCharge = 10;
-const freeDeliveryThreshold = 499;
+const { deliveryCharge, freeDeliveryThreshold } = DELIVERY_POLICY;
 const shippingFor = (subTotal: number) => (subTotal >= freeDeliveryThreshold ? 0 : deliveryCharge);
 // How long an unpaid order holds its stock while the customer pays
 const PAYMENT_WINDOW_MINUTES = Math.max(5, Number(process.env.ORDER_PAYMENT_TIMEOUT_MINUTES) || 30);
@@ -250,7 +250,7 @@ const idempotentReplay = async (res: Response, order: OrderDocument) => {
     if (order.fulfillmentStatus === 'Cancelled') {
         throw new ApiError(409, "This checkout was cancelled; please place the order again");
     }
-    const payment = await Payment.findOne({ orderId: order._id }).sort({ createdAt: -1 });
+    const payment = await Payment.findOne({ orderId: order._id }).sort({ createdAt: -1, _id: -1 });
     if (!payment) throw new ApiError(409, "This checkout is still being created; please try again in a moment");
     return res.status(200).json(
         new ApiResponse(200, checkoutResponse(order, payment), "Order and Payment retrieved (idempotent request)")
@@ -462,6 +462,8 @@ const deliveryPolicy = asyncHandler(async (_req: Request, res: Response) => {
 });
 
 const ORDER_POPULATE = { path: 'items.productId', select: 'category name price image' };
+// The admin list also shows each product's current stock (dashboard top products)
+const ADMIN_ORDER_POPULATE = { ...ORDER_POPULATE, select: `${ORDER_POPULATE.select} stock` };
 
 /** Filters shared by the admin order list: ?status=&paymentStatus=&search=&from=&to= */
 type OrderListQuery = Record<string, unknown>;
@@ -516,8 +518,8 @@ const allOrders = asyncHandler(async (req: Request, res: Response) => {
         Order.countDocuments(filter),
         Order.find(filter)
             .populate('payments')
-            .populate(ORDER_POPULATE)
-            .sort({ createdAt: -1 })
+            .populate(ADMIN_ORDER_POPULATE)
+            .sort({ createdAt: -1, _id: -1 })
             .skip(skip)
             .limit(limit)
     ]);
@@ -551,7 +553,7 @@ const userOrders = asyncHandler(async (req: Request, res: Response) => {
         Order.find(filter)
             .populate('payments')
             .populate(ORDER_POPULATE)
-            .sort({ createdAt: -1 })
+            .sort({ createdAt: -1, _id: -1 })
             .skip(skip)
             .limit(limit)
     ]);
@@ -595,7 +597,7 @@ const updateStatus = asyncHandler(async (req: Request, res: Response) => {
         throw new ApiError(409, `Cannot change an order from ${current} to ${newStatus}`);
     }
 
-    const payment = await Payment.findOne({ orderId: order._id }).sort({ createdAt: -1 });
+    const payment = await Payment.findOne({ orderId: order._id }).sort({ createdAt: -1, _id: -1 });
     // Only orders from before Razorpay-only checkout can be cash on delivery
     const isCod = payment?.paymentProvider === 'COD';
 
@@ -678,7 +680,7 @@ const getDashboardStats = asyncHandler(async (req: Request, res: Response) => {
         Payment.aggregate<StatusCount>([{ $group: { _id: '$paymentProvider', count: { $sum: 1 } } }]),
         Product.estimatedDocumentCount(),
         User.estimatedDocumentCount(),
-        Order.find({}).populate('payments').sort({ createdAt: -1 }).limit(5),
+        Order.find({}).populate('payments').sort({ createdAt: -1, _id: -1 }).limit(5),
         // The latest six calendar months, oldest first: collected revenue only (same rule as the total)
         Order.aggregate([
             { $match: { createdAt: { $gte: sixMonthsAgo }, ...revenueMatch } },

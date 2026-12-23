@@ -58,7 +58,7 @@ const getAllPayments = asyncHandler(async (req: Request, res: Response) => {
                 select: 'razorpayOrderId orderNumber grandTotal fulfillmentStatus paymentStatus items shippingAddress createdAt'
             })
             .populate({ path: 'userId', select: 'name email phone' })
-            .sort({ createdAt: -1 })
+            .sort({ createdAt: -1, _id: -1 })
             .skip(skip)
             .limit(limit),
         Payment.aggregate<LedgerStatusRow>([
@@ -150,7 +150,7 @@ const getPaymentsByOrderId = asyncHandler(async (req: Request, res: Response) =>
         throw new ApiError(403, "Access denied: You do not have permission to view payments for this order");
     }
 
-    const payments = await Payment.find({ orderId }).sort({ createdAt: -1 });
+    const payments = await Payment.find({ orderId }).sort({ createdAt: -1, _id: -1 });
     const body = req.user?.role === 'admin' ? payments : payments.map((p) => toPublicPayment(p));
     res.status(200).json(new ApiResponse(200, body, "Order payment transactions retrieved successfully"));
 });

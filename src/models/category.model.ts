@@ -14,8 +14,34 @@ export const slugify = (text: string = ''): string => {
 };
 
 /**
+ * Sub-category: one level below a category (e.g. Snacks → Chips & Crisps), stored inside its category.
+ * Products store the sub-category NAME as text in `subCategory`, next to the category name.
+ * Slugs are unique within their category (checked in the category controller).
+ */
+const subCategorySchema = new mongoose.Schema(
+    {
+        name: {
+            type: String,
+            required: [true, 'Sub-category name is required'],
+            trim: true,
+            maxlength: 100
+        },
+        slug: {
+            type: String,
+            required: [true, 'Sub-category slug is required'],
+            trim: true,
+            lowercase: true
+        },
+        description: { type: String, default: '', trim: true, maxlength: 500 },
+        image: { type: String, default: '', trim: true },
+        emoji: { type: String, default: '', trim: true }
+    },
+    { timestamps: true, toJSON: { virtuals: true }, toObject: { virtuals: true } }
+);
+
+/**
  * Category Schema
- * Represents a product category. Categories are flat: there are no sub-categories.
+ * Represents a product category, with an optional list of sub-categories (one level deep).
  */
 const categorySchema = new mongoose.Schema(
     {
@@ -49,6 +75,10 @@ const categorySchema = new mongoose.Schema(
             type: String,
             default: '',
             trim: true
+        },
+        subCategories: {
+            type: [subCategorySchema],
+            default: []
         }
     },
     {
@@ -64,6 +94,9 @@ categorySchema.pre('validate', function () {
         this.slug = slugify(this.name);
     } else if (this.slug) {
         this.slug = slugify(this.slug);
+    }
+    for (const sub of this.subCategories ?? []) {
+        sub.slug = slugify(sub.slug || sub.name);
     }
 });
 

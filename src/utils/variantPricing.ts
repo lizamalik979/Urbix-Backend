@@ -192,3 +192,25 @@ export const getVariantImage = (product: PricingProduct | null | undefined, labe
     const link = links.find((l) => selected[l.attribute] === l.value);
     return link ? link.image : images[0];
 };
+
+/** The product fields `getAvailableStock` reads, besides the pricing ones. */
+export interface StockProduct extends PricingProduct {
+    stock?: number | null;
+    sizeStock?: Map<string, number> | Record<string, number> | null;
+}
+
+/**
+ * Units available for this option: the variant's stock, else per-size stock when tracked, else total stock.
+ * Shared by the cart (what may be added) and the shopping assistant (what it calls in stock).
+ */
+export const getAvailableStock = (product: StockProduct, label: unknown): number => {
+    const total = product.stock !== undefined && product.stock !== null ? product.stock : 50;
+    const perVariant = getVariantStock(product, label);
+    if (perVariant !== undefined) return Math.min(total, perVariant);
+    const sizeValue = getVariantSizeValue(product, label);
+    if (!sizeValue || !product.sizeStock) return total;
+    // Hydrated documents hold a Map; plain objects (e.g. lean results) hold a record
+    const sizeStock = product.sizeStock;
+    const perSize = sizeStock instanceof Map ? sizeStock.get(sizeValue) : sizeStock[sizeValue];
+    return perSize !== undefined ? Math.min(total, perSize) : total;
+};

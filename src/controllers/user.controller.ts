@@ -18,7 +18,7 @@ import {
 } from '../utils/totp.js'
 import { encryptSecret, decryptSecret, openSecret, isEncrypted, hashBackupCode, backupCodeMatches, isHashedCode } from '../utils/secretBox.js'
 import { invalidateAuthUser } from '../utils/authCache.js'
-import { escapeRegex, buildPagination } from '../utils/validate.js'
+import { escapeRegex, buildPagination, getPagination } from '../utils/validate.js'
 import { issueDeviceCookie } from '../utils/deviceCookie.js'
 import { normalizeIndianMobile, issueOtp, consumeOtp } from '../services/otp.js'
 import type { OtpChannel, OtpPurpose } from '../models/otp.model.js'
@@ -682,41 +682,54 @@ const updateUserProfile = asyncHandler(async (req, res) => {
  * Access: Admin Only
  */
 const getAllUsers = asyncHandler(async (req, res) => {
-    const { role, search, page, limit = '20' } = req.query as {
-        role?: string; search?: string; page?: string; limit?: string;
-    };
+    const { role, search } = req.query as { role?: string; search?: string };
+    const { page, limit, skip } = getPagination(req.query, { defaultLimit: 20, maxLimit: 100 });
+    // Admin search is a regex scan; deep offsets make it worse, so numbered pages stop at 5,000 accounts
+    const maxPage = Math.max(1, Math.floor(5000 / limit));
+    if (page > maxPage) throw new ApiError(400, `page can be at most ${maxPage} with limit=${limit}`);
 
-    const filter: { role?: string; $or?: Record<string, unknown>[] } = {};
-    if (role && ['user', 'admin'].includes(role)) {
-        filter.role = role;
-    }
-
+    // The search applies to the list and to the role counts; the role tab only to the list
+    const searchFilter: { $or?: Record<string, unknown>[] } = {};
     const cleanSearch = String(search || '').trim().slice(0, 100);
     if (cleanSearch) {
         const pattern = escapeRegex(cleanSearch);
-        filter.$or = [
+        searchFilter.$or = [
             { name: { $regex: pattern, $options: "i" } },
             { email: { $regex: pattern, $options: "i" } }
         ];
     }
+    const filter: Record<string, unknown> = { ...searchFilter };
+    if (role && ['user', 'admin'].includes(role)) {
+        filter.role = role;
+    }
 
-    const total = await User.countDocuments(filter);
-    const currentPage = Math.max(1, parseInt(page || '') || 1);
-    const pageSize = Math.max(1, Math.min(100, parseInt(limit) || 20));
-    const totalPages = Math.ceil(total / pageSize);
+    const [users, roleRows] = await Promise.all([
+        User.find(filter)
+            .select(SAFE_USER_FIELDS + " -cartData")
+            .sort({ createdAt: -1, _id: -1 })
+            .skip(skip)
+            .limit(limit),
+        User.aggregate<{ _id: string | null; count: number }>([
+            { $match: searchFilter },
+            { $group: { _id: '$role', count: { $sum: 1 } } }
+        ])
+    ]);
 
-    const users = await User.find(filter)
-        .select(SAFE_USER_FIELDS + " -cartData")
-        .sort({ createdAt: -1 })
-        .skip((currentPage - 1) * pageSize)
-        .limit(pageSize);
+    // Exact role values, so each count equals the total of the tab it labels
+    const counts = { all: 0, user: 0, admin: 0 };
+    for (const row of roleRows) {
+        counts.all += row.count;
+        if (row._id === 'admin' || row._id === 'user') counts[row._id] += row.count;
+    }
+    const total = filter.role ? counts[filter.role as 'user' | 'admin'] : counts.all;
+    const pagination = buildPagination(total, page, limit);
 
     res.status(200).json(
         new ApiResponse(
             200,
-            { users, total, totalPages, currentPage, pageSize },
+            { users, total, totalPages: pagination.totalPages, currentPage: page, pageSize: limit, counts },
             "Users fetched successfully",
-            buildPagination(total, currentPage, pageSize)
+            { ...pagination, maxPage }
         )
     );
 });

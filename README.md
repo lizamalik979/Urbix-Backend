@@ -121,7 +121,7 @@ Send the token in any of: a `token` header, `Authorization: Bearer <token>`, or 
 
 **Login lockout and known devices.** A successful login, admin login or registration sets an httpOnly, signed `login_device` cookie (180 days, path `/api/v1/user`) tied to that account. Failed logins from a browser holding a valid cookie are counted per device, separately from failures from unknown devices. So someone who types wrong passwords for another person's email on purpose only locks out unknown devices; the owner can still log in from a browser they have used before. The cookie is only sent when the frontend calls the API with credentials (axios `withCredentials: true`, fetch `credentials: 'include'`); without that, every login uses the shared per-account limit.
 
-### Routes (88 method + path combinations, including the health check)
+### Routes (93 method + path combinations, including the health check)
 
 **Root**
 
@@ -253,6 +253,16 @@ Email moderation tokens are single-use, stored only as a hash, and expire after 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | POST | `/subscribe` | Public | Subscribe an email (repeat subscriptions are a no-op) |
+
+**Shopping assistant** — `/api/v1/assistant` (Gemini; contract and setup in [docs/AI_ASSISTANT.md](docs/AI_ASSISTANT.md))
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| GET | `/status` | Public | `{ available }`: whether the assistant is configured (the widget hides itself when not) |
+| POST | `/session` | Public | Start a chat (guest or signed in) → `{ sessionId, token }`; send the token as `X-Chat-Session` |
+| GET | `/session` | Chat token | The chat so far, with live product cards |
+| POST | `/session/claim` | Logged in + chat token | After login: the guest chat becomes the shopper's and carries on |
+| POST | `/chat` | Chat token | `{ message }` → reply as Server-Sent Events (`text`, `status`, `products`, `action`, `done`, `error`) |
 
 ### Checkout
 
@@ -437,6 +447,12 @@ npm run dev            # http://localhost:4000 (runs the TypeScript directly via
 | `npm run migrate:orders` | Migrate legacy order documents (after `npm run build`) |
 | `npm run backfill:category-emojis` | Add emojis to existing categories (after `npm run build`) |
 | `npm run backfill` | Encrypt legacy 2FA data (after `npm run build`; also runs at startup) |
+| `npm run seed:dummy-food` | Load the dummy food catalogue ([samples/dummy-food-products.csv](samples/dummy-food-products.csv), placeholder images, `DMY-` SKUs). `-- --dry-run` validates only, `-- --remove` deletes them again |
+| `npm run seed:dummy-activity` | Add dummy shoppers (`@dummy.urbix.test`, password `Dummy@1234`), orders in every stage (`DMY-` order numbers, no Razorpay calls, stock untouched), payments and reviews over the current catalogue, then recalculate product ratings. `-- --users=150 --seed=3`, `-- --dry-run`, `-- --reset` replaces earlier dummy activity, `-- --remove` deletes it |
+| `npm run catalog:generate` | Generate a large dummy catalogue (default 1200 products, `-- --count=5000 --seed=7`) as import-sized CSVs in `samples/generated/`. Load them with `npm run seed:dummy-food -- --file=samples/generated` |
+| `npm run products:export` | Write every product to `exports/products-<date>.csv` (git-ignored) in the bulk-upload format. `-- --out=file.csv`, `-- --category="Drinks"` |
+| `npm run products:import -- --file=x.csv` | Upload a CSV like `POST /product/bulk-upload`: rows with a `productId` update, others create. `--dry-run` to preview, `--create-categories` |
+| `npm run assistant -- <command>` | Shopping assistant: `index` creates the Atlas vector index, `embed` embeds new/changed products, `status`, `ask "question"` runs one question through the real model, `eval` scores the 50 test questions in `test/fixtures/assistantEval.json` |
 
 Other one-off scripts in `src/scripts/` can be run directly with `npx tsx src/scripts/<name>.ts`.
 

@@ -26,8 +26,8 @@ const checkDb = async () => {
     const Payment = mongoose.model('Payment', new mongoose.Schema<PaymentRow>({}, { strict: false }));
     const Order = mongoose.model('Order', new mongoose.Schema({}, { strict: false }));
 
-    const payments = await Payment.find({}).sort({ createdAt: -1 });
-    const orders = await Order.find({}).sort({ createdAt: -1 });
+    const payments = await Payment.find({}).sort({ createdAt: -1, _id: -1 });
+    const orders = await Order.find({}).sort({ createdAt: -1, _id: -1 });
 
     console.log('Total Orders in DB:', orders.length);
     console.log('Total Payments in DB:', payments.length);

@@ -214,7 +214,7 @@ export const getProductReviews = asyncHandler(async (req, res) => {
     const [reviews, grouped] = await Promise.all([
         Review.find(approved)
             .select('-approvedByEmail -approvedBy')
-            .sort({ createdAt: -1 })
+            .sort({ createdAt: -1, _id: -1 })
             .skip(skip)
             .limit(limit),
         Review.aggregate([
@@ -317,7 +317,7 @@ export const adminGetReviews = asyncHandler(async (req, res) => {
         Review.find(filter)
             .populate('productId', 'name image price category')
             .populate('userId', 'name email')
-            .sort({ createdAt: -1 })
+            .sort({ createdAt: -1, _id: -1 })
             .skip(skip)
             .limit(limit)
     ]);
