@@ -1,10 +1,10 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { Types } from 'mongoose';
+import { newId } from '../src/db/ids.js';
 import { DUMMY_EMAIL, DUMMY_ORDER_NUMBER, generateDummyActivity, type SourceProduct } from '../src/utils/dummyActivity.js';
 
 const products: SourceProduct[] = Array.from({ length: 300 }, (_, i) => ({
-    _id: new Types.ObjectId(),
+    _id: newId(),
     name: `Product ${i}`,
     category: ['Drinks', 'Spices and Masalas', 'Biscuits & Bakery'][i % 3],
     image: [`https://placehold.co/800x800/png?text=${i}`],
@@ -16,7 +16,7 @@ const activity = generateDummyActivity(products, { users: 80, seed: 11, now });
 const { users, orders, payments, reviews } = activity;
 
 describe('dummy activity generator', () => {
-    test('is deterministic for a seed (apart from ObjectIds)', () => {
+    test('is deterministic for a seed (apart from the ids)', () => {
         const again = generateDummyActivity(products, { users: 80, seed: 11, now });
         assert.deepEqual(again.users.map((u) => u.email), users.map((u) => u.email));
         assert.deepEqual(again.reviews.map((r) => r.rating), reviews.map((r) => r.rating));
@@ -45,7 +45,7 @@ describe('dummy activity generator', () => {
             assert.equal(o.grandTotal, o.subTotal + o.shippingCost);
             assert.equal(new Set(o.items.map((i) => `${i.productId}|${i.variantId}`)).size, o.items.length);
 
-            const p = payments.filter((x) => x.orderId.equals(o._id));
+            const p = payments.filter((x) => x.orderId === o._id);
             assert.equal(p.length, 1);
             assert.equal(p[0].amountPaise, Math.round(o.grandTotal * 100));
             const expected = { Paid: 'Success', Unpaid: 'Failed', Refunded: 'Refunded' }[o.paymentStatus];
@@ -73,7 +73,18 @@ describe('dummy activity generator', () => {
     test('the data has variety: every rating, every order stage, shoppers without orders', () => {
         assert.deepEqual([...new Set(reviews.map((r) => r.rating))].sort(), [1, 2, 3, 4, 5]);
         assert.deepEqual([...new Set(orders.map((o) => o.fulfillmentStatus))].sort(), ['Cancelled', 'Delivered', 'Placed', 'Processing', 'Shipped']);
-        assert.ok(users.some((u) => !orders.some((o) => o.userId.equals(u._id))));
+        assert.ok(users.some((u) => !orders.some((o) => o.userId === u._id)));
         assert.ok(new Set(reviews.map((r) => String(r.productId))).size >= 30);
+    });
+
+    test('ids are lowercase 24-hex strings, unique across every kind of row', () => {
+        const ids = [
+            ...users.flatMap((u) => [u._id, ...u.addresses.map((a) => a._id)]),
+            ...orders.flatMap((o) => [o._id, ...o.items.map((i) => i._id)]),
+            ...payments.map((p) => p._id),
+            ...reviews.map((r) => r._id)
+        ];
+        for (const id of ids) assert.match(id, /^[0-9a-f]{24}$/);
+        assert.equal(new Set(ids).size, ids.length);
     });
 });

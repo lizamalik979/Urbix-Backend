@@ -1,6 +1,10 @@
 import crypto from 'crypto';
-import { Payment, type PaymentDocument } from '../models/payment.model.js';
-import type { OrderDocument } from '../models/order.model.js';
+import { and, eq, ne, sql } from 'drizzle-orm';
+import { db } from '../db/pool.js';
+import { withTransaction } from '../db/tx.js';
+import { paymentAttempts, payments, type PaymentAttemptRow } from '../db/schema/commerce.js';
+import type { OrderRecord } from '../repositories/orders.js';
+import { loadAttempts, loadPayment, type PaymentRecord } from '../repositories/payments.js';
 import { getRazorpay } from '../utils/gateways.js';
 import { CURRENCY, expectedPaise, isStoreCurrency } from '../utils/money.js';
 import { withRetry } from '../utils/retry.js';
@@ -20,7 +24,8 @@ import { markPaymentRefunded, markPaymentSucceeded } from './paymentLifecycle.js
  * Refunds are issued from the Razorpay dashboard; applyRazorpayRefund() records them (refund.processed
  * webhook) on the payment record and, once the whole amount is refunded, on the order.
  *
- * Every payment seen on the Razorpay order (failed ones included) is stored in the record's `attempts`.
+ * Every payment seen on the Razorpay order (failed ones included) is stored in the record's attempt history
+ * (payment_attempts).
  */
 
 const log = logger.child({ component: 'razorpay' });
@@ -44,13 +49,13 @@ export interface RazorpayPaymentEntity {
 }
 
 export type SettleOutcome =
-    | { kind: 'succeeded'; payment: PaymentDocument; order: OrderDocument; changed: boolean }
-    | { kind: 'duplicate_payment'; payment: PaymentDocument; order: OrderDocument }
+    | { kind: 'succeeded'; payment: PaymentRecord; order: OrderRecord; changed: boolean }
+    | { kind: 'duplicate_payment'; payment: PaymentRecord; order: OrderRecord }
     | { kind: 'mismatch'; reason: 'order_mismatch' | 'currency_mismatch' | 'amount_mismatch' }
     | { kind: 'not_captured'; gatewayStatus: string };
 
 type SettleSource = 'verify' | 'webhook' | 'reconcile';
-type PaymentRecord = Pick<PaymentDocument, '_id' | 'razorpayOrderId' | 'amount' | 'amountPaise'>;
+type SettleRecord = Pick<PaymentRecord, '_id' | 'orderId' | 'razorpayOrderId' | 'amount' | 'amountPaise'>;
 
 /**
  * Constant-time check of Razorpay's checkout signature: HMAC-SHA256(order_id + "|" + payment_id)
@@ -71,7 +76,7 @@ export const isValidHmac = (payload: string | Buffer, signature: unknown, secret
 
 /** Why `entity` can't settle `record`, or null when it matches exactly. */
 export const mismatchReason = (
-    record: Pick<PaymentDocument, 'razorpayOrderId' | 'amount' | 'amountPaise'>,
+    record: Pick<PaymentRecord, 'razorpayOrderId' | 'amount'> & { amountPaise?: number | null },
     entity: Pick<RazorpayPaymentEntity, 'order_id' | 'currency' | 'amount'>
 ): 'order_mismatch' | 'currency_mismatch' | 'amount_mismatch' | null => {
     if (!record.razorpayOrderId || entity.order_id !== record.razorpayOrderId) return 'order_mismatch';
@@ -117,19 +122,19 @@ export const captureRazorpayPayment = async (entity: RazorpayPaymentEntity): Pro
 // A later status never goes back to an earlier one (webhooks can arrive out of order)
 const STATUS_RANK: Record<string, number> = { created: 0, failed: 1, authorized: 1, captured: 2, refunded: 3 };
 const rank = (status: string) => STATUS_RANK[status] ?? 0;
-const textOrNull = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 500) : null);
+const textOrNull = (v: unknown, max = 500) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
 
 /** Our stored form of one Razorpay payment on the order. */
 export const toAttempt = (entity: RazorpayPaymentEntity) => ({
     razorpayPaymentId: entity.id,
-    status: String(entity.status),
-    method: textOrNull(entity.method),
+    status: String(entity.status).slice(0, 20),
+    method: textOrNull(entity.method, 50),
     amountPaise: Number.isSafeInteger(Number(entity.amount)) ? Number(entity.amount) : null,
-    errorCode: textOrNull(entity.error_code),
+    errorCode: textOrNull(entity.error_code, 100),
     errorDescription: textOrNull(entity.error_description),
-    errorReason: textOrNull(entity.error_reason),
-    errorSource: textOrNull(entity.error_source),
-    errorStep: textOrNull(entity.error_step),
+    errorReason: textOrNull(entity.error_reason, 255),
+    errorSource: textOrNull(entity.error_source, 100),
+    errorStep: textOrNull(entity.error_step, 100),
     createdAt: typeof entity.created_at === 'number' ? new Date(entity.created_at * 1000) : null,
     recordedAt: new Date()
 });
@@ -169,70 +174,78 @@ export const summarizeAttempts = <T extends AttemptLike>(attempts: T[], paidWith
 
 /**
  * Store (or update) the given Razorpay payments in the record's attempt history, then renumber the
- * attempts and update `failedAttempts`, `succeededOnAttempt` and the last failure reason.
+ * attempts (in the order the customer made them) and update `failedAttempts`, `succeededOnAttempt` and the
+ * last failure reason.
  *
- * Concurrency: every change to `attempts` increments `attemptsVersion`, and the summary is written only
- * if the version is still the one it was computed from (otherwise it is recomputed), so concurrent
- * webhooks and verify calls can't lose an attempt or leave a stale count.
+ * Concurrency: everything happens in one transaction holding the payment row's lock, so concurrent webhooks
+ * and verify calls are applied one after the other and can't lose an attempt or leave a stale count.
  */
-export const recordAttempts = async (paymentRecordId: PaymentDocument['_id'], entities: RazorpayPaymentEntity[]): Promise<void> => {
-    for (const entity of entities) {
-        if (!entity?.id) continue;
-        const attempt = toAttempt(entity);
-        // New attempt: append it
-        const pushed = await Payment.updateOne(
-            { _id: paymentRecordId, 'attempts.razorpayPaymentId': { $ne: attempt.razorpayPaymentId } },
-            { $push: { attempts: attempt }, $inc: { attemptsVersion: 1 } }
-        );
-        if (pushed.modifiedCount === 1) continue;
-        // Known attempt: refresh it, unless what we hold is already further along
-        const notBehind = Object.keys(STATUS_RANK).filter((s) => rank(s) <= rank(attempt.status));
-        await Payment.updateOne(
-            { _id: paymentRecordId, attempts: { $elemMatch: { razorpayPaymentId: attempt.razorpayPaymentId, status: { $in: notBehind } } } },
-            {
-                $set: {
-                    'attempts.$.status': attempt.status,
-                    ...(attempt.method && { 'attempts.$.method': attempt.method }),
-                    ...(attempt.errorCode && {
-                        'attempts.$.errorCode': attempt.errorCode,
-                        'attempts.$.errorDescription': attempt.errorDescription,
-                        'attempts.$.errorReason': attempt.errorReason,
-                        'attempts.$.errorSource': attempt.errorSource,
-                        'attempts.$.errorStep': attempt.errorStep
-                    }),
-                    ...(attempt.createdAt && { 'attempts.$.createdAt': attempt.createdAt })
-                },
-                $inc: { attemptsVersion: 1 }
-            }
-        );
-    }
-    await refreshAttemptSummary(paymentRecordId);
-};
+export const recordAttempts = async (paymentRecordId: string, entities: RazorpayPaymentEntity[]): Promise<void> => {
+    await withTransaction(async (tx) => {
+        const [record] = await tx
+            .select({ status: payments.status, razorpayPaymentId: payments.razorpayPaymentId })
+            .from(payments)
+            .where(eq(payments._id, paymentRecordId))
+            .for('update');
+        if (!record) return;
+        const stored = (await loadAttempts(tx, [paymentRecordId])).get(paymentRecordId) ?? [];
+        const byId = new Map(stored.map((a) => [a.razorpayPaymentId, { ...a }]));
 
-const refreshAttemptSummary = async (paymentRecordId: PaymentDocument['_id']) => {
-    for (let tries = 0; tries < 5; tries += 1) {
-        const doc = await Payment.findById(paymentRecordId).select('attempts attemptsVersion razorpayPaymentId status').lean();
-        if (!doc) return;
-        const summary = summarizeAttempts((doc.attempts || []) as unknown as AttemptLike[], doc.razorpayPaymentId);
-        const set: Record<string, unknown> = {
-            attempts: summary.attempts,
+        for (const entity of entities) {
+            if (!entity?.id) continue;
+            const attempt = toAttempt(entity);
+            const known = byId.get(attempt.razorpayPaymentId);
+            if (!known) {
+                // New attempt: append it
+                const row = { paymentId: paymentRecordId, position: byId.size, attempt: null, ...attempt };
+                await tx.insert(paymentAttempts).values(row);
+                byId.set(attempt.razorpayPaymentId, row);
+                continue;
+            }
+            // Known attempt: refresh it, unless what we hold is already further along
+            if (!(known.status in STATUS_RANK) || rank(known.status) > rank(attempt.status)) continue;
+            const set: Partial<PaymentAttemptRow> = { status: attempt.status };
+            if (attempt.method) set.method = attempt.method;
+            if (attempt.errorCode) {
+                Object.assign(set, {
+                    errorCode: attempt.errorCode,
+                    errorDescription: attempt.errorDescription,
+                    errorReason: attempt.errorReason,
+                    errorSource: attempt.errorSource,
+                    errorStep: attempt.errorStep
+                });
+            }
+            if (attempt.createdAt) set.createdAt = attempt.createdAt;
+            await tx
+                .update(paymentAttempts)
+                .set(set)
+                .where(and(eq(paymentAttempts.paymentId, paymentRecordId), eq(paymentAttempts.razorpayPaymentId, attempt.razorpayPaymentId)));
+            Object.assign(known, set);
+        }
+
+        // Renumber in the order the attempts were made (the stored list order follows) and refresh the summary
+        const summary = summarizeAttempts([...byId.values()] as unknown as Array<AttemptLike & { position: number }>, record.razorpayPaymentId);
+        for (const [index, a] of summary.attempts.entries()) {
+            const before = byId.get(a.razorpayPaymentId);
+            if (before && before.attempt === a.attempt && before.position === index) continue;
+            await tx
+                .update(paymentAttempts)
+                .set({ attempt: a.attempt, position: index })
+                .where(and(eq(paymentAttempts.paymentId, paymentRecordId), eq(paymentAttempts.razorpayPaymentId, a.razorpayPaymentId)));
+        }
+        const set: Partial<typeof payments.$inferInsert> = {
             failedAttempts: summary.failedAttempts,
-            succeededOnAttempt: summary.succeededOnAttempt
+            succeededOnAttempt: summary.succeededOnAttempt,
+            attemptsVersion: sql`${payments.attemptsVersion} + 1` as unknown as number
         };
         // While unpaid, show why the latest attempt failed
-        if (doc.status !== 'Success' && summary.lastFailureReason) set.errorMessage = summary.lastFailureReason;
-        const res = await Payment.updateOne(
-            // `null` also matches records that have never had an attempt recorded (no version yet)
-            { _id: paymentRecordId, attemptsVersion: doc.attemptsVersion ?? null },
-            { $set: set }
-        );
-        if (res.matchedCount === 1) return;
-    }
-    log.warn('attempts.summary_conflict', { paymentId: paymentRecordId });
+        if (record.status !== 'Success' && summary.lastFailureReason) set.errorMessage = summary.lastFailureReason;
+        await tx.update(payments).set(set).where(eq(payments._id, paymentRecordId));
+    });
 };
 
 /** Pull every payment on the Razorpay order into the attempt history (best effort). */
-export const syncAttemptsFromRazorpay = async (record: PaymentRecord): Promise<void> => {
+export const syncAttemptsFromRazorpay = async (record: Pick<PaymentRecord, '_id' | 'razorpayOrderId'>): Promise<void> => {
     if (!record.razorpayOrderId) return;
     try {
         await recordAttempts(record._id, await fetchRazorpayOrderPayments(record.razorpayOrderId));
@@ -240,6 +253,41 @@ export const syncAttemptsFromRazorpay = async (record: PaymentRecord): Promise<v
         log.warn('attempts.sync_failed', { paymentId: record._id, razorpayOrderId: record.razorpayOrderId, err });
     }
 };
+
+// ---------- Extra (duplicate) payments ----------
+
+/**
+ * Change a record's extra-payment lists under the row lock (the JSON column is read and written whole, so the
+ * lock stands in for MongoDB's atomic $addToSet / $pull).
+ */
+const updateExtraPayments = (paymentRecordId: string, change: (extra: string[] | null, refunded: string[] | null) => {
+    extraPaymentIds?: string[];
+    refundedExtraPaymentIds?: string[];
+} | null) =>
+    withTransaction(async (tx) => {
+        const [row] = await tx
+            .select({ extraPaymentIds: payments.extraPaymentIds, refundedExtraPaymentIds: payments.refundedExtraPaymentIds })
+            .from(payments)
+            .where(eq(payments._id, paymentRecordId))
+            .for('update');
+        if (!row) return;
+        const set = change(row.extraPaymentIds ?? null, row.refundedExtraPaymentIds ?? null);
+        if (set) await tx.update(payments).set(set).where(eq(payments._id, paymentRecordId));
+    });
+
+/** $addToSet extraPaymentIds: an extra captured payment to refund by hand. */
+const addExtraPayment = (paymentRecordId: string, razorpayPaymentId: string) =>
+    updateExtraPayments(paymentRecordId, (extra) =>
+        extra?.includes(razorpayPaymentId) ? null : { extraPaymentIds: [...(extra ?? []), razorpayPaymentId] });
+
+/** $pull extraPaymentIds + $addToSet refundedExtraPaymentIds: an extra payment that has been fully refunded. */
+const moveToRefundedExtraPayments = (paymentRecordId: string, razorpayPaymentId: string) =>
+    updateExtraPayments(paymentRecordId, (extra, refunded) => {
+        const set: { extraPaymentIds?: string[]; refundedExtraPaymentIds?: string[] } = {};
+        if (extra) set.extraPaymentIds = extra.filter((id) => id !== razorpayPaymentId);
+        if (!refunded?.includes(razorpayPaymentId)) set.refundedExtraPaymentIds = [...(refunded ?? []), razorpayPaymentId];
+        return Object.keys(set).length > 0 ? set : null;
+    });
 
 // ---------- Settlement ----------
 
@@ -249,7 +297,7 @@ export const syncAttemptsFromRazorpay = async (record: PaymentRecord): Promise<v
  * Pass `knownAttempts` when the caller already fetched the order's payments (saves an API call).
  */
 export const settleRazorpayPayment = async (
-    record: PaymentDocument,
+    record: SettleRecord,
     entity: RazorpayPaymentEntity,
     { source, knownAttempts }: { source: SettleSource; knownAttempts?: RazorpayPaymentEntity[] }
 ): Promise<SettleOutcome> => {
@@ -269,10 +317,10 @@ export const settleRazorpayPayment = async (
         log.error('payment.mismatch', { ...ctx, reason });
         // Not one of this order's attempts unless it is on this Razorpay order
         if (reason !== 'order_mismatch') await recordAttempts(record._id, [entity]);
-        await Payment.updateOne(
-            { _id: record._id, status: { $ne: 'Success' } },
-            { $set: { errorMessage: `Razorpay payment ${entity.id} rejected: ${reason}` } }
-        );
+        await db
+            .update(payments)
+            .set({ errorMessage: `Razorpay payment ${entity.id} rejected: ${reason}` })
+            .where(and(eq(payments._id, record._id), ne(payments.status, 'Success')));
         return { kind: 'mismatch', reason };
     }
 
@@ -298,11 +346,11 @@ export const settleRazorpayPayment = async (
     else await syncAttemptsFromRazorpay(record);
     // Make sure the paying attempt itself is there even if Razorpay couldn't be asked for the list
     await recordAttempts(record._id, [current]);
-    const payment = (await Payment.findById(record._id)) ?? result.payment;
+    const payment = (await loadPayment(db, record._id)) ?? result.payment;
 
     if (payment.razorpayPaymentId && payment.razorpayPaymentId !== current.id) {
         // The order was already paid by another Razorpay payment: the customer has been charged twice
-        await Payment.updateOne({ _id: record._id }, { $addToSet: { extraPaymentIds: current.id } });
+        await addExtraPayment(record._id, current.id);
         log.error('payment.duplicate_capture', { ...ctx, settledBy: payment.razorpayPaymentId, action: 'refund the extra payment from the Razorpay dashboard' });
         return { kind: 'duplicate_payment', payment, order: result.order };
     }
@@ -323,7 +371,7 @@ export const refundStateOf = (entity: Pick<RazorpayPaymentEntity, 'amount' | 'am
 };
 
 export type RefundOutcome =
-    | { kind: 'refunded'; full: boolean; changed: boolean; payment: PaymentDocument; order: OrderDocument | null }
+    | { kind: 'refunded'; full: boolean; changed: boolean; payment: PaymentRecord; order: OrderRecord | null }
     | { kind: 'extra_payment_refunded'; full: boolean }
     | { kind: 'nothing_refunded' }
     | { kind: 'unknown_payment' }
@@ -334,7 +382,7 @@ export type RefundOutcome =
  * the running total in `amount_refunded`), and must be either the payment that paid the order or one of
  * its extra (duplicate) payments.
  */
-export const applyRazorpayRefund = async (record: PaymentDocument, entity: RazorpayPaymentEntity): Promise<RefundOutcome> => {
+export const applyRazorpayRefund = async (record: PaymentRecord, entity: RazorpayPaymentEntity): Promise<RefundOutcome> => {
     const ctx = { paymentId: record._id, orderId: record.orderId, razorpayOrderId: record.razorpayOrderId, razorpayPaymentId: entity.id };
     if (!record.razorpayOrderId || entity.order_id !== record.razorpayOrderId) return { kind: 'mismatch', reason: 'order_mismatch' };
     if (!isStoreCurrency(entity.currency)) return { kind: 'mismatch', reason: 'currency_mismatch' };
@@ -345,10 +393,7 @@ export const applyRazorpayRefund = async (record: PaymentDocument, entity: Razor
     if (record.extraPaymentIds?.includes(entity.id) || record.refundedExtraPaymentIds?.includes(entity.id)) {
         // A duplicate payment being given back: once it's whole, it no longer needs a manual refund
         if (state.full) {
-            await Payment.updateOne(
-                { _id: record._id },
-                { $pull: { extraPaymentIds: entity.id }, $addToSet: { refundedExtraPaymentIds: entity.id } }
-            );
+            await moveToRefundedExtraPayments(record._id, entity.id);
         }
         log.info('refund.extra_payment', { ...ctx, refundedPaise: state.refundedPaise, full: state.full });
         return { kind: 'extra_payment_refunded', full: state.full };

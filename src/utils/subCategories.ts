@@ -1,4 +1,4 @@
-import { slugify } from '../models/category.model.js';
+import { slugify } from '../domain/categories.js';
 
 type SubCategoryLike = { _id?: unknown; name: string; slug: string };
 

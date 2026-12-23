@@ -1,28 +1,34 @@
 import type { Request, Response } from 'express';
+import { and, count, desc, eq, gte, inArray, like, lte, ne, or, sql, sum, type SQL } from 'drizzle-orm';
 import { DELIVERY_POLICY } from '../constant.js';
-import { Order, ORDER_FULFILLMENT_STATUSES, ORDER_PAYMENT_STATUSES, ORDER_STAGES, ORDER_TRANSITIONS, toPublicOrder, type OrderDocument, type OrderFulfillmentStatus } from "../models/order.model.js";
-import { Payment, toPublicPayment, type PaymentDocument } from "../models/payment.model.js";
-import { User } from "../models/user.model.js";
-import { Product, type ProductDocument } from "../models/product.model.js";
+import { db } from '../db/pool.js';
+import { asId, isValidId, newId } from '../db/ids.js';
+import { isDuplicateKey } from '../db/errors.js';
+import { withTransaction, affectedRows } from '../db/tx.js';
+import { orderItems, orders, payments, type NewOrderRow, type NewPaymentRow, type OrderRow } from '../db/schema/commerce.js';
+import { products, type ProductRow } from '../db/schema/products.js';
+import { users } from '../db/schema/users.js';
+import { ORDER_FULFILLMENT_STATUSES, ORDER_PAYMENT_STATUSES, ORDER_STAGES, ORDER_TRANSITIONS, type OrderFulfillmentStatus, type OrderPaymentStatus } from '../domain/orders.js';
+import { escapeLike, loadLineProducts, loadOrder, orderJson, toPublicOrder, withItems, type OrderRecord } from '../repositories/orders.js';
+import { loadAttempts, loadPayment, paymentColumns, paymentJson, toPublicPayment, type PaymentRecord } from '../repositories/payments.js';
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { ApiError } from "../utils/ApiError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import crypto from 'crypto';
-import mongoose, { type ClientSession, type Types } from 'mongoose';
 import { getUnitPrice, getVariantImage } from '../utils/variantPricing.js';
-import { reserveStock, restoreItems, releaseOrderStock, isTransactionUnsupportedError } from '../utils/inventory.js';
+import { reserveStock, releaseOrderStock } from '../utils/inventory.js';
 import { getRazorpay, isRazorpayConfigured } from '../utils/gateways.js';
 import { CURRENCY, expectedPaise, fromPaise, toPaise } from '../utils/money.js';
 import { isTransientError, withRetry } from '../utils/retry.js';
 import { logger } from '../utils/logger.js';
-import { getPagination, buildPagination, escapeRegex } from '../utils/validate.js';
-import { cancelUnpaidOrder, removeOrderedItemsFromCart } from '../services/paymentLifecycle.js';
+import { getPagination, buildPagination } from '../utils/validate.js';
+import { cancelUnpaidOrder } from '../services/paymentLifecycle.js';
 import { fetchRazorpayPayment, settleRazorpayPayment } from '../services/razorpay.js';
 import { isOrderPaidAtGateway, maybeRunPaymentJobs, runPaymentJobs } from '../services/paymentJobs.js';
 
 const log = logger.child({ component: 'checkout' });
 
-type IdLike = Types.ObjectId | string | null | undefined;
+type IdLike = string | null | undefined;
 
 /** Shipping address as sent by the storefront (several legacy field names are accepted). */
 interface RawShippingAddress {
@@ -56,7 +62,7 @@ interface RawOrderItem {
 
 /** Order line built from the catalog */
 interface EnrichedOrderItem {
-    productId: Types.ObjectId;
+    productId: string;
     variantId: string | null;
     quantity: number;
     priceAtTimeOfPurchase: number;
@@ -65,15 +71,6 @@ interface EnrichedOrderItem {
     size: string | null;
     image: unknown[];
 }
-
-interface MongoLikeError {
-    code?: number;
-    keyPattern?: Record<string, unknown>;
-    message?: string;
-}
-
-const asMongoError = (err: unknown): MongoLikeError =>
-    (err && typeof err === 'object' ? err : {}) as MongoLikeError;
 
 // Delivery: a flat fee, waived once the items come to the free-delivery threshold (both in rupees).
 // The storefront reads both from GET /order/delivery.
@@ -122,7 +119,7 @@ const normalizeShippingAddress = (addressObj: RawShippingAddress = {}): Shipping
 };
 
 // Product photos with the purchased option's photo first, so order views show what was bought
-const orderLineImages = (product: ProductDocument, label: unknown): unknown[] => {
+const orderLineImages = (product: Pick<ProductRow, 'image'> & Parameters<typeof getVariantImage>[0], label: unknown): unknown[] => {
     const images = Array.isArray(product.image) ? [...product.image] : [];
     const chosen = getVariantImage(product, label);
     return chosen ? [chosen, ...images.filter((img) => img !== chosen)] : images;
@@ -132,111 +129,69 @@ const orderLineImages = (product: ProductDocument, label: unknown): unknown[] =>
  * Builds order lines from the catalog. Prices always come from the database, never from the client.
  */
 const enrichOrderItems = async (items: RawOrderItem[]): Promise<EnrichedOrderItem[]> => {
-    const productIds = items
-        .map(i => i.productId || i._id)
-        .filter((id): id is Types.ObjectId | string => Boolean(id) && mongoose.isValidObjectId(id));
+    const productIds = [...new Set(items
+        .map(i => String(i.productId || i._id || '').toLowerCase())
+        .filter((id) => isValidId(id)))];
 
-    const products = await Product.find({ _id: { $in: productIds } })
-        .select("name price discount attributes variantPrices variantImages variants sizes image stock sizeStock category");
-    const productMap = new Map(products.map(p => [p._id.toString(), p]));
+    const rows = productIds.length === 0 ? [] : await db
+        .select({
+            _id: products._id, name: products.name, price: products.price, discount: products.discount,
+            attributes: products.attributes, variantPrices: products.variantPrices, variantImages: products.variantImages,
+            variants: products.variants, sizes: products.sizes, image: products.image, category: products.category
+        })
+        .from(products)
+        .where(inArray(products._id, productIds));
+    // Legacy `sizes` is a list of size names
+    const productMap = new Map(rows.map(p => [p._id, { ...p, sizes: p.sizes as string[] }]));
 
     return items.map((item): EnrichedOrderItem => {
-        const pid = (item.productId || item._id)?.toString() || '';
+        const pid = String(item.productId || item._id || '').toLowerCase();
         const prod = productMap.get(pid);
         if (!prod) {
             throw new ApiError(404, `Product '${text(item.name) || pid}' is no longer available`);
         }
 
         return {
-            productId: new mongoose.Types.ObjectId(pid),
+            productId: pid,
             variantId: text(item.variantId || item.size) || null,
             quantity: Math.max(1, Math.floor(Number(item.quantity)) || 1),
             // Whole paise, so line totals and the gateway amount add up exactly
             priceAtTimeOfPurchase: fromPaise(toPaise(getUnitPrice(prod, item.size))),
-            name: prod.name,
+            name: prod.name.trim(),
             category: prod.category || 'General',
-            size: typeof item.size === 'string' ? item.size : null,
+            size: typeof item.size === 'string' ? item.size.trim() : null,
             image: orderLineImages(prod, item.size)
         };
     });
 };
 
 /**
- * Create the order + payment record and reserve stock as one unit.
- * Uses a MongoDB transaction when the server supports it (replica set / Atlas). On a standalone
- * server it falls back to explicit compensation: any failure after stock is taken puts it back.
- * Only "transactions not supported" triggers the fallback; every other error is re-thrown, so the
- * deduction can never run twice.
+ * Create the order (with its lines) + payment record and reserve stock as one unit: one transaction, so an
+ * out-of-stock line or any failed write leaves nothing behind (no order, no payment, no stock taken).
  */
 interface OrderData {
-    _id: Types.ObjectId;
-    userId: string;
-    razorpayOrderId: string;
+    order: NewOrderRow & { _id: string };
     items: EnrichedOrderItem[];
-    [key: string]: unknown;
+    payment: NewPaymentRow & { _id: string };
 }
 
-const createOrderWithStock = async (
-    { orderData, paymentData }: { orderData: OrderData; paymentData: Record<string, unknown> }
-): Promise<{ order: OrderDocument; payment: PaymentDocument }> => {
-    let session: ClientSession | null = null;
-    try {
-        session = await mongoose.startSession();
-    } catch {
-        session = null;
-    }
-
-    try {
-        if (session) {
-            try {
-                const txSession = session;
-                let order: OrderDocument | undefined;
-                let payment: PaymentDocument | undefined;
-                await txSession.withTransaction(async () => {
-                    await reserveStock(orderData.items, { session: txSession });
-                    const [createdOrder] = await Order.create([orderData], { session: txSession });
-                    if (!createdOrder) throw new ApiError(500, 'Order could not be created');
-                    const [createdPayment] = await Payment.create([{ ...paymentData, orderId: createdOrder._id }], { session: txSession });
-                    if (!createdPayment) throw new ApiError(500, 'Payment record could not be created');
-                    order = createdOrder;
-                    payment = createdPayment;
-                });
-                if (!order || !payment) throw new ApiError(500, 'Checkout transaction did not complete');
-                return { order, payment };
-            } catch (err) {
-                if (!isTransactionUnsupportedError(err)) throw err;
-                // Standalone MongoDB: nothing was written; continue without a transaction
-            }
-        }
-
-        await reserveStock(orderData.items);
-        let order: OrderDocument;
-        try {
-            order = await Order.create(orderData);
-        } catch (err) {
-            await restoreItems(orderData.items);
-            throw err;
-        }
-
-        let payment: PaymentDocument;
-        try {
-            payment = await Payment.create({ ...paymentData, orderId: order._id });
-        } catch (err) {
-            await Order.deleteOne({ _id: order._id });
-            await restoreItems(orderData.items);
-            throw err;
-        }
-        return { order, payment };
-    } finally {
-        if (session) await session.endSession();
-    }
+const createOrderWithStock = async ({ order, items, payment }: OrderData): Promise<{ order: OrderRecord; payment: PaymentRecord }> => {
+    await withTransaction(async (tx) => {
+        await reserveStock(items, { tx });
+        await tx.insert(orders).values(order);
+        await tx.insert(orderItems).values(items.map((item, position) => ({ ...item, _id: newId(), orderId: order._id, position })));
+        await tx.insert(payments).values(payment);
+    });
+    const [created, createdPayment] = await Promise.all([loadOrder(db, order._id), loadPayment(db, payment._id)]);
+    if (!created || !createdPayment) throw new ApiError(500, 'Checkout transaction did not complete');
+    return { order: created, payment: createdPayment };
 };
 
 /**
  * What the storefront needs to open Razorpay Checkout (or resume paying). Only public order /
  * payment fields: never raw gateway responses, the idempotency key or other internal bookkeeping.
  */
-const checkoutResponse = (order: OrderDocument, payment: PaymentDocument) => ({
+const checkoutResponse = (order: OrderRecord, payment: PaymentRecord) => ({
     id: payment.razorpayOrderId,              // Razorpay order id: pass as `order_id` to Razorpay Checkout
     amount: expectedPaise(payment),           // paise
     currency: CURRENCY,
@@ -246,11 +201,30 @@ const checkoutResponse = (order: OrderDocument, payment: PaymentDocument) => ({
     paymentDeadline: order.reservationExpiresAt
 });
 
-const idempotentReplay = async (res: Response, order: OrderDocument) => {
+const latestPayment = async (orderId: string): Promise<PaymentRecord | null> => {
+    const [payment] = await db
+        .select(paymentColumns)
+        .from(payments)
+        .where(eq(payments.orderId, orderId))
+        .orderBy(desc(payments.createdAt), desc(payments._id))
+        .limit(1);
+    return payment ?? null;
+};
+
+const findByIdempotencyKey = async (idempotencyKey: string, userId?: string): Promise<OrderRecord | null> => {
+    const [row] = await db
+        .select()
+        .from(orders)
+        .where(and(eq(orders.idempotencyKey, idempotencyKey), userId ? eq(orders.userId, userId) : undefined))
+        .limit(1);
+    return row ? (await withItems(db, [row]))[0] : null;
+};
+
+const idempotentReplay = async (res: Response, order: OrderRecord) => {
     if (order.fulfillmentStatus === 'Cancelled') {
         throw new ApiError(409, "This checkout was cancelled; please place the order again");
     }
-    const payment = await Payment.findOne({ orderId: order._id }).sort({ createdAt: -1, _id: -1 });
+    const payment = await latestPayment(order._id);
     if (!payment) throw new ApiError(409, "This checkout is still being created; please try again in a moment");
     return res.status(200).json(
         new ApiResponse(200, checkoutResponse(order, payment), "Order and Payment retrieved (idempotent request)")
@@ -313,7 +287,7 @@ const checkout = asyncHandler(async (req: Request, res: Response) => {
     }
 
     if (idempotencyKey) {
-        const existingOrder = await Order.findOne({ idempotencyKey, userId: currentUserId });
+        const existingOrder = await findByIdempotencyKey(idempotencyKey, currentUserId);
         if (existingOrder) return idempotentReplay(res, existingOrder);
     }
 
@@ -330,8 +304,8 @@ const checkout = asyncHandler(async (req: Request, res: Response) => {
     }
 
     // Our ids are chosen up front so the Razorpay order can carry them in its notes
-    const orderId = new mongoose.Types.ObjectId();
-    const paymentId = new mongoose.Types.ObjectId();
+    const orderId = newId();
+    const paymentId = newId();
 
     let razorpayOrderId: string;
     try {
@@ -339,8 +313,8 @@ const checkout = asyncHandler(async (req: Request, res: Response) => {
         const razorpayOrder = await withRetry(() => getRazorpay().orders.create({
             amount: grandTotalPaise,
             currency: CURRENCY,
-            receipt: orderId.toString(),
-            notes: { orderId: orderId.toString(), paymentId: paymentId.toString(), userId: currentUserId }
+            receipt: orderId,
+            notes: { orderId, paymentId, userId: currentUserId }
         }), { label: 'razorpay.orders.create', retries: 2 });
         if (Number(razorpayOrder.amount) !== grandTotalPaise || razorpayOrder.currency !== CURRENCY) {
             throw new Error(`Razorpay order ${razorpayOrder.id} was created for ${razorpayOrder.amount} ${razorpayOrder.currency}, expected ${grandTotalPaise} ${CURRENCY}`);
@@ -351,26 +325,36 @@ const checkout = asyncHandler(async (req: Request, res: Response) => {
         throw new ApiError(502, "Couldn't start the payment with Razorpay. Please try again.");
     }
 
-    const orderData: OrderData = {
+    const order: OrderData['order'] = {
         _id: orderId,
         userId: currentUserId,
         razorpayOrderId,
-        items: enrichedItems,
         subTotal: fromPaise(subTotalPaise),
         taxAmount: fromPaise(taxPaise),
         shippingCost: fromPaise(shippingPaise),
+        discountAmount: 0,
         grandTotal: fromPaise(grandTotalPaise),
-        shippingAddress,
+        shipFirstName: shippingAddress.firstName,
+        shipLastName: shippingAddress.lastName,
+        // Optional: absent rather than '' (as the old model stored it)
+        shipEmail: shippingAddress.email || null,
+        shipPhone: shippingAddress.phone,
+        shipStreet: shippingAddress.street,
+        shipCity: shippingAddress.city,
+        shipState: shippingAddress.state,
+        shipZipcode: shippingAddress.zipcode,
+        shipCountry: shippingAddress.country,
         fulfillmentStatus: 'Pending',
         paymentStatus: 'Unpaid',
         notes: text(notes).slice(0, 500),
         // "Buy now": the items didn't come from the cart, so paying mustn't remove them from it
         keepCart: keepCart === true,
         reservationExpiresAt: new Date(Date.now() + PAYMENT_WINDOW_MINUTES * 60 * 1000),
-        ...(idempotencyKey && { idempotencyKey })
+        idempotencyKey: idempotencyKey ?? null
     };
-    const paymentData = {
+    const payment: OrderData['payment'] = {
         _id: paymentId,
+        orderId,
         userId: currentUserId,
         razorpayOrderId,
         paymentProvider: 'Razorpay',
@@ -380,16 +364,15 @@ const checkout = asyncHandler(async (req: Request, res: Response) => {
         status: 'Initiated'
     };
 
-    let newOrder: OrderDocument;
-    let newPayment: PaymentDocument;
+    let newOrder: OrderRecord;
+    let newPayment: PaymentRecord;
     try {
-        ({ order: newOrder, payment: newPayment } = await createOrderWithStock({ orderData, paymentData }));
+        ({ order: newOrder, payment: newPayment } = await createOrderWithStock({ order, items: enrichedItems, payment }));
     } catch (err) {
         log.info('checkout.not_created', { orderId, razorpayOrderId, reason: err instanceof Error ? err.message : String(err) });
-        // Two identical requests raced: return the one that won
-        const mongoErr = asMongoError(err);
-        if (mongoErr.code === 11000 && idempotencyKey && (mongoErr.keyPattern?.idempotencyKey || String(mongoErr.message).includes('idempotencyKey'))) {
-            const existingOrder = await Order.findOne({ idempotencyKey });
+        // Two identical requests raced: return the one that won (this one's transaction rolled back)
+        if (idempotencyKey && isDuplicateKey(err, 'uniq_orders_idempotency_key')) {
+            const existingOrder = await findByIdempotencyKey(idempotencyKey);
             if (existingOrder) return idempotentReplay(res, existingOrder);
         }
         throw err;
@@ -412,7 +395,7 @@ const verifyRazorpay = asyncHandler(async (req: Request, res: Response) => {
     if (!data) throw new ApiError(400, "Payment verification failed");
     const { payment, razorpayPaymentId } = data;
 
-    const respond = (status: number, order: OrderDocument, record: PaymentDocument, message: string) =>
+    const respond = (status: number, order: OrderRecord, record: PaymentRecord, message: string) =>
         res.status(status).json(new ApiResponse(status, { order: toPublicOrder(order), payment: toPublicPayment(record) }, message));
 
     // Already settled by this very payment (a retried call, or the webhook got there first)
@@ -461,33 +444,30 @@ const deliveryPolicy = asyncHandler(async (_req: Request, res: Response) => {
     res.status(200).json(new ApiResponse(200, { deliveryCharge, freeDeliveryThreshold }, "Delivery policy"));
 });
 
-const ORDER_POPULATE = { path: 'items.productId', select: 'category name price image' };
-// The admin list also shows each product's current stock (dashboard top products)
-const ADMIN_ORDER_POPULATE = { ...ORDER_POPULATE, select: `${ORDER_POPULATE.select} stock` };
-
 /** Filters shared by the admin order list: ?status=&paymentStatus=&search=&from=&to= */
 type OrderListQuery = Record<string, unknown>;
 
-const buildOrderFilter = (query: OrderListQuery): Record<string, unknown> => {
-    const filter: Record<string, unknown> = {};
+const buildOrderFilter = (query: OrderListQuery): SQL | undefined => {
+    const conditions: SQL[] = [];
     const status = typeof query.status === 'string' ? query.status : '';
     if ((ORDER_FULFILLMENT_STATUSES as readonly string[]).includes(status)) {
-        filter.fulfillmentStatus = status;
+        conditions.push(eq(orders.fulfillmentStatus, status as OrderFulfillmentStatus));
     }
     if (typeof query.paymentStatus === 'string' && (ORDER_PAYMENT_STATUSES as readonly string[]).includes(query.paymentStatus)) {
-        filter.paymentStatus = query.paymentStatus;
+        conditions.push(eq(orders.paymentStatus, query.paymentStatus as OrderPaymentStatus));
     }
     const search = text(query.search).slice(0, 100);
     if (search) {
-        const or: Record<string, unknown>[] = [
-            { razorpayOrderId: search },
-            // Older orders carry a generated ORD-… number
-            { orderNumber: { $regex: `^${escapeRegex(search.toUpperCase())}` } },
-            { 'shippingAddress.email': search.toLowerCase() },
-            { 'shippingAddress.phone': search }
+        const anyOf: SQL[] = [
+            eq(orders.razorpayOrderId, search),
+            // Older orders carry a generated ORD-… number (stored upper-case)
+            like(orders.orderNumber, `${escapeLike(search.toUpperCase())}%`),
+            eq(orders.shipEmail, search.toLowerCase()),
+            eq(orders.shipPhone, search)
         ];
-        if (mongoose.isValidObjectId(search)) or.push({ _id: search });
-        filter.$or = or;
+        const id = asId(search);
+        if (id) anyOf.push(eq(orders._id, id));
+        conditions.push(or(...anyOf) as SQL);
     }
     const toDate = (v: unknown) => {
         if (typeof v !== 'string' || !v) return null;
@@ -496,14 +476,38 @@ const buildOrderFilter = (query: OrderListQuery): Record<string, unknown> => {
     };
     const from = toDate(query.from);
     const to = toDate(query.to);
-    if (from || to) {
-        const createdAt: { $gte?: Date; $lte?: Date } = {};
-        if (from) createdAt.$gte = from;
-        if (to) createdAt.$lte = to;
-        filter.createdAt = createdAt;
-    }
-    return filter;
+    if (from) conditions.push(gte(orders.createdAt, from));
+    if (to) conditions.push(lte(orders.createdAt, to));
+    return conditions.length > 0 ? and(...conditions) : undefined;
 };
+
+/**
+ * Orders as the lists return them: each with its payment records (populate('payments'), oldest first) and,
+ * with `products`, each line's product (category name price image, plus stock for the admin list). A fixed
+ * number of queries for the whole page.
+ */
+const listJson = async (rows: OrderRow[], { products: withProducts = false, withStock = false } = {}) => {
+    const records = await withItems(db, rows);
+    const ids = records.map((o) => o._id);
+    const paymentRows = ids.length === 0 ? [] : await db
+        .select(paymentColumns)
+        .from(payments)
+        .where(inArray(payments.orderId, ids))
+        .orderBy(payments.createdAt, payments._id);
+    const [attempts, productsById] = await Promise.all([
+        loadAttempts(db, paymentRows.map((p) => p._id)),
+        withProducts ? loadLineProducts(db, records, { withStock }) : Promise.resolve(undefined)
+    ]);
+    const paymentsByOrder = new Map<string, ReturnType<typeof paymentJson>[]>();
+    for (const p of paymentRows) {
+        const list = paymentsByOrder.get(p.orderId) ?? [];
+        list.push(paymentJson(p, attempts.get(p._id) ?? []));
+        paymentsByOrder.set(p.orderId, list);
+    }
+    return records.map((o) => orderJson(o, { payments: paymentsByOrder.get(o._id) ?? [], products: productsById }));
+};
+
+const newestFirst = [desc(orders.createdAt), desc(orders._id)];
 
 /**
  * Order list for the admin panel (all orders).
@@ -512,20 +516,17 @@ const buildOrderFilter = (query: OrderListQuery): Record<string, unknown> => {
 const allOrders = asyncHandler(async (req: Request, res: Response) => {
     const query: OrderListQuery = { ...req.query, ...(req.method === 'POST' ? req.body : {}) };
     const { page, limit, skip } = getPagination(query, { defaultLimit: 50, maxLimit: 100 });
-    const filter = buildOrderFilter(query);
+    const where = buildOrderFilter(query);
 
-    const [total, orders] = await Promise.all([
-        Order.countDocuments(filter),
-        Order.find(filter)
-            .populate('payments')
-            .populate(ADMIN_ORDER_POPULATE)
-            .sort({ createdAt: -1, _id: -1 })
-            .skip(skip)
-            .limit(limit)
+    const [[{ total }], rows] = await Promise.all([
+        db.select({ total: count() }).from(orders).where(where),
+        db.select().from(orders).where(where).orderBy(...newestFirst).limit(limit).offset(skip)
     ]);
+    // The admin list also shows each product's current stock (dashboard top products)
+    const list = await listJson(rows, { products: true, withStock: true });
 
     res.status(200).json(
-        new ApiResponse(200, orders, "All Orders Fetched Successfully", buildPagination(total, page, limit))
+        new ApiResponse(200, list, "All Orders Fetched Successfully", buildPagination(total, page, limit))
     );
 });
 
@@ -542,24 +543,21 @@ const userOrders = asyncHandler(async (req: Request, res: Response) => {
         if (req.user.role !== 'admin') {
             throw new ApiError(403, "Access denied: You can only view your own purchases");
         }
-        if (!mongoose.isValidObjectId(requested)) throw new ApiError(400, "Invalid user ID");
-        targetUserId = requested;
+        const id = asId(requested);
+        if (!id) throw new ApiError(400, "Invalid user ID");
+        targetUserId = id;
     }
 
     const { page, limit, skip } = getPagination(query, { defaultLimit: 20, maxLimit: 50 });
-    const filter = { userId: targetUserId };
-    const [total, orders] = await Promise.all([
-        Order.countDocuments(filter),
-        Order.find(filter)
-            .populate('payments')
-            .populate(ORDER_POPULATE)
-            .sort({ createdAt: -1, _id: -1 })
-            .skip(skip)
-            .limit(limit)
+    const where = eq(orders.userId, targetUserId);
+    const [[{ total }], rows] = await Promise.all([
+        db.select({ total: count() }).from(orders).where(where),
+        db.select().from(orders).where(where).orderBy(...newestFirst).limit(limit).offset(skip)
     ]);
+    const list = await listJson(rows, { products: true });
 
     res.status(200).json(
-        new ApiResponse(200, orders, "User Orders Fetched successfully", buildPagination(total, page, limit))
+        new ApiResponse(200, list, "User Orders Fetched successfully", buildPagination(total, page, limit))
     );
 });
 
@@ -570,9 +568,10 @@ export const ORDER_STATUS_VALUES: string[] = [...ORDER_STAGES];
  * Update order status (admin panel)
  */
 const updateStatus = asyncHandler(async (req: Request, res: Response) => {
-    const { orderId, status, reason } = req.body;
+    const { status, reason } = req.body;
 
-    if (!mongoose.isValidObjectId(orderId)) {
+    const orderId = asId(req.body.orderId);
+    if (!orderId) {
         throw new ApiError(400, "Invalid Order ID");
     }
     const newStatus = ORDER_STATUS_VALUES.includes(status) ? status as OrderFulfillmentStatus : undefined;
@@ -584,20 +583,20 @@ const updateStatus = asyncHandler(async (req: Request, res: Response) => {
         throw new ApiError(400, "Please give a reason for cancelling this order");
     }
 
-    const order = await Order.findById(orderId);
+    const order = await loadOrder(db, orderId);
     if (!order) {
         throw new ApiError(404, "Order not found");
     }
 
-    const current = order.fulfillmentStatus as OrderFulfillmentStatus;
+    const current = order.fulfillmentStatus;
     if (current === newStatus) {
-        return res.status(200).json(new ApiResponse(200, order, "Status unchanged"));
+        return res.status(200).json(new ApiResponse(200, orderJson(order), "Status unchanged"));
     }
     if (!ORDER_TRANSITIONS[current]?.includes(newStatus)) {
         throw new ApiError(409, `Cannot change an order from ${current} to ${newStatus}`);
     }
 
-    const payment = await Payment.findOne({ orderId: order._id }).sort({ createdAt: -1, _id: -1 });
+    const payment = await latestPayment(order._id);
     // Only orders from before Razorpay-only checkout can be cash on delivery
     const isCod = payment?.paymentProvider === 'COD';
 
@@ -613,7 +612,7 @@ const updateStatus = asyncHandler(async (req: Request, res: Response) => {
         if (!cancelled) {
             throw new ApiError(409, "The order changed while it was being cancelled. Please refresh and try again.");
         }
-        return res.status(200).json(new ApiResponse(200, cancelled, "Status Updated Successfully"));
+        return res.status(200).json(new ApiResponse(200, orderJson(cancelled), "Status Updated Successfully"));
     }
 
     // Unpaid online orders can only be cancelled; any other move would also stop their stock
@@ -622,37 +621,35 @@ const updateStatus = asyncHandler(async (req: Request, res: Response) => {
         throw new ApiError(409, "This online order hasn't been paid yet");
     }
 
-    const set: { fulfillmentStatus: OrderFulfillmentStatus; reservationExpiresAt: null; deliveredAt?: Date } = { fulfillmentStatus: newStatus, reservationExpiresAt: null };
+    const set: Partial<NewOrderRow> = { fulfillmentStatus: newStatus, reservationExpiresAt: null };
     if (newStatus === 'Delivered') set.deliveredAt = new Date();
 
-    const updated = await Order.findOneAndUpdate(
-        { _id: order._id, fulfillmentStatus: current },
-        { $set: set },
-        { returnDocument: 'after' }
-    );
-    if (!updated) {
+    const moved = await db
+        .update(orders)
+        .set(set)
+        .where(and(eq(orders._id, order._id), eq(orders.fulfillmentStatus, current)));
+    if (affectedRows(moved) !== 1) {
         throw new ApiError(409, "The order changed while it was being updated. Please refresh and try again.");
     }
+    let updated = await loadOrder(db, order._id);
+    if (!updated) throw new ApiError(404, "Order not found");
 
     // Older cash-on-delivery orders: the money is collected at delivery
     if (newStatus === 'Delivered' && isCod && payment && updated.paymentStatus === 'Unpaid') {
-        const paid = await Payment.findOneAndUpdate(
-            { _id: payment._id, status: 'Initiated' },
-            { $set: { status: 'Success' } },
-            { returnDocument: 'after' }
-        );
-        if (paid) {
-            updated.paymentStatus = 'Paid';
-            await updated.save();
+        const paid = await db
+            .update(payments)
+            .set({ status: 'Success' })
+            .where(and(eq(payments._id, payment._id), eq(payments.status, 'Initiated')));
+        if (affectedRows(paid) === 1) {
+            await db.update(orders).set({ paymentStatus: 'Paid' }).where(eq(orders._id, order._id));
+            updated = (await loadOrder(db, order._id)) ?? updated;
         }
     }
 
-    res.status(200).json(new ApiResponse(200, updated, "Status Updated Successfully"));
+    res.status(200).json(new ApiResponse(200, orderJson(updated), "Status Updated Successfully"));
 });
 
 /** First day of the month `monthsBack` months ago (UTC) */
-interface StatusCount { _id: string; count: number }
-
 const monthStart = (monthsBack: number): Date => {
     const d = new Date();
     return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - monthsBack, 1));
@@ -661,51 +658,45 @@ const monthStart = (monthsBack: number): Date => {
 /**
  * Sales dashboard for the admin panel (aggregations only; nothing loads every order)
  */
-const getDashboardStats = asyncHandler(async (req: Request, res: Response) => {
+const getDashboardStats = asyncHandler(async (_req: Request, res: Response) => {
     // Money actually collected: paid orders, plus older cash-on-delivery orders that were delivered (they
     // may never have been marked paid). Not awaiting-payment checkouts, refunded orders, or payments that
     // arrived after a cancellation and are waiting to be refunded (requiresRefund).
-    const revenueMatch = {
-        $or: [{ paymentStatus: 'Paid' }, { fulfillmentStatus: 'Delivered', paymentStatus: { $ne: 'Refunded' } }],
-        requiresRefund: { $ne: true }
-    };
+    const revenueMatch = and(
+        or(eq(orders.paymentStatus, 'Paid'), and(eq(orders.fulfillmentStatus, 'Delivered'), ne(orders.paymentStatus, 'Refunded'))),
+        eq(orders.requiresRefund, false)
+    );
     const sixMonthsAgo = monthStart(5);
+    // UTC calendar month (the session time zone is UTC), the same text $dateToString gave
+    const month = sql<string>`DATE_FORMAT(${orders.createdAt}, '%Y-%m')`;
 
-    const [statusCounts, revenueAgg, providerCounts, totalProducts, totalUsers, recentOrders, monthlySales] = await Promise.all([
-        Order.aggregate<StatusCount>([{ $group: { _id: '$fulfillmentStatus', count: { $sum: 1 } } }]),
-        Order.aggregate<{ totalRevenue: number }>([
-            { $match: revenueMatch },
-            { $group: { _id: null, totalRevenue: { $sum: "$grandTotal" } } }
-        ]),
-        Payment.aggregate<StatusCount>([{ $group: { _id: '$paymentProvider', count: { $sum: 1 } } }]),
-        Product.estimatedDocumentCount(),
-        User.estimatedDocumentCount(),
-        Order.find({}).populate('payments').sort({ createdAt: -1, _id: -1 }).limit(5),
+    const [statusCounts, [revenueRow], providerCounts, [productCount], [userCount], recentRows, monthlySales] = await Promise.all([
+        db.select({ _id: orders.fulfillmentStatus, count: count() }).from(orders).groupBy(orders.fulfillmentStatus),
+        db.select({ totalRevenue: sum(orders.grandTotal).mapWith(Number) }).from(orders).where(revenueMatch),
+        db.select({ _id: payments.paymentProvider, count: count() }).from(payments).groupBy(payments.paymentProvider),
+        db.select({ n: count() }).from(products),
+        db.select({ n: count() }).from(users),
+        db.select().from(orders).orderBy(...newestFirst).limit(5),
         // The latest six calendar months, oldest first: collected revenue only (same rule as the total)
-        Order.aggregate([
-            { $match: { createdAt: { $gte: sixMonthsAgo }, ...revenueMatch } },
-            {
-                $group: {
-                    _id: { $dateToString: { format: "%Y-%m", date: "$createdAt" } },
-                    revenue: { $sum: "$grandTotal" },
-                    orders: { $sum: 1 }
-                }
-            },
-            { $sort: { _id: 1 } }
-        ])
+        db.select({ _id: month, revenue: sum(orders.grandTotal).mapWith(Number), orders: count() })
+            .from(orders)
+            .where(and(gte(orders.createdAt, sixMonthsAgo), revenueMatch))
+            .groupBy(month)
+            .orderBy(month)
     ]);
+    const recentOrders = await listJson(recentRows);
 
     const countOf = (statuses: string[]) => statusCounts.filter((s) => statuses.includes(s._id)).reduce((n, s) => n + s.count, 0);
     const providerCount = (name: string) => providerCounts.find((p) => p._id === name)?.count || 0;
 
     const stats = {
-        totalRevenue: revenueAgg[0]?.totalRevenue || 0,
-        totalOrders: statusCounts.reduce((n: number, s: StatusCount) => n + s.count, 0),
+        totalRevenue: revenueRow?.totalRevenue || 0,
+        totalOrders: statusCounts.reduce((n, s) => n + s.count, 0),
         deliveredOrders: countOf(['Delivered']),
         // Placed orders still to deliver (awaiting-payment orders aren't counted)
         pendingOrders: countOf(['Placed', 'Processing', 'Shipped']),
-        totalProducts,
-        totalUsers,
+        totalProducts: productCount?.n ?? 0,
+        totalUsers: userCount?.n ?? 0,
         paymentDistribution: {
             razorpay: providerCount('Razorpay'),
             cod: providerCount('COD'),
@@ -718,22 +709,31 @@ const getDashboardStats = asyncHandler(async (req: Request, res: Response) => {
     res.status(200).json(new ApiResponse(200, stats, "Dashboard metrics fetched successfully"));
 });
 
+/** True when the order has a payment record in one of these statuses. */
+const hasPayment = async (orderId: string, statuses: Array<NewPaymentRow['status'] & string>): Promise<boolean> => {
+    const [row] = await db
+        .select({ id: payments._id })
+        .from(payments)
+        .where(and(eq(payments.orderId, orderId), inArray(payments.status, statuses)))
+        .limit(1);
+    return Boolean(row);
+};
+
 /**
  * Super Admin order deletion, for orders where no money ever moved (e.g. abandoned or test orders).
  * Orders that were paid or refunded are kept, with their payment records, as the accounting trail.
  * Stock is given back unless the goods were delivered (and only once).
  */
 const deleteOrder = asyncHandler(async (req: Request, res: Response) => {
-    const { orderId } = req.body;
-
-    if (!orderId || !mongoose.isValidObjectId(orderId)) {
+    const orderId = asId(req.body.orderId);
+    if (!orderId) {
         throw new ApiError(400, "Valid Order ID is required");
     }
     if (req.user?.role !== 'admin') {
         throw new ApiError(403, "Access denied: Only Super Admin can delete orders");
     }
 
-    const order = await Order.findById(orderId);
+    const order = await loadOrder(db, orderId);
     if (!order) {
         throw new ApiError(404, "Order not found");
     }
@@ -742,16 +742,13 @@ const deleteOrder = asyncHandler(async (req: Request, res: Response) => {
     }
     // Money has moved on this order (paid, then refunded): keep the order and its payment records as
     // the accounting trail. Cancelled orders already release their stock.
-    const moneyMoved = order.paymentStatus === 'Refunded' || await Payment.exists({
-        orderId: order._id,
-        status: { $in: ['Success', 'Refunded'] }
-    });
+    const moneyMoved = order.paymentStatus === 'Refunded' || await hasPayment(order._id, ['Success', 'Refunded']);
     if (moneyMoved) {
         throw new ApiError(409, "This order has a payment or refund history, so it is kept for your records. Cancelled orders don't hold any stock.");
     }
     // An online payment may still be completed; deleting its record would leave the money untracked
     const paymentWindowOpen = order.reservationExpiresAt && new Date(order.reservationExpiresAt).getTime() > Date.now();
-    if (paymentWindowOpen && await Payment.exists({ orderId: order._id, status: 'Initiated' })) {
+    if (paymentWindowOpen && await hasPayment(order._id, ['Initiated'])) {
         throw new ApiError(409, "The customer's payment may still arrive; cancel the order first or wait for the payment window to close.");
     }
     // The window has closed, but a payment made near the deadline may not have reached us yet (a slow
@@ -768,11 +765,22 @@ const deleteOrder = asyncHandler(async (req: Request, res: Response) => {
         throw new ApiError(409, "Razorpay has a payment for this order, so it has been recorded and the order is kept.");
     }
 
-    if (order.fulfillmentStatus !== 'Delivered') {
-        await releaseOrderStock(order._id);
-    }
-    await Payment.deleteMany({ orderId });
-    await Order.deleteOne({ _id: orderId });
+    // Restock, payment records and the order (its lines and attempts cascade) go together or not at all
+    await withTransaction(async (tx) => {
+        const [locked] = await tx
+            .select({ paymentStatus: orders.paymentStatus, fulfillmentStatus: orders.fulfillmentStatus })
+            .from(orders)
+            .where(eq(orders._id, orderId))
+            .for('update');
+        if (!locked) throw new ApiError(404, "Order not found");
+        // A payment that arrived while Razorpay was being asked
+        if (locked.paymentStatus !== 'Unpaid') throw new ApiError(409, "Paid orders can't be deleted.");
+        if (locked.fulfillmentStatus !== 'Delivered') {
+            await releaseOrderStock(orderId, { tx });
+        }
+        await tx.delete(payments).where(eq(payments.orderId, orderId));
+        await tx.delete(orders).where(eq(orders._id, orderId));
+    });
 
     res.status(200).json(new ApiResponse(200, {}, "Order and linked payments deleted successfully"));
 });

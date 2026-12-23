@@ -1,11 +1,11 @@
 # 🛍️ Urbix — Backend API
 
-REST API for **Urbix**, an e-commerce platform. Built with **TypeScript, Express 5 + MongoDB**, it powers the Urbix storefront and the Urbix admin panel. It handles authentication with optional 2FA, role-based access control, product reviews, and payments through Razorpay (INR).
+REST API for **Urbix**, an e-commerce platform. Built with **TypeScript, Express 5 + MySQL (MariaDB)**, it powers the Urbix storefront and the Urbix admin panel. It handles authentication with optional 2FA, role-based access control, product reviews, and payments through Razorpay (INR).
 
 ![Node.js](https://img.shields.io/badge/Node.js_20+-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)
 ![Express.js](https://img.shields.io/badge/Express_5-000000?style=for-the-badge&logo=express&logoColor=white)
-![MongoDB](https://img.shields.io/badge/MongoDB-4EA94B?style=for-the-badge&logo=mongodb&logoColor=white)
+![MySQL](https://img.shields.io/badge/MySQL%20%2F%20MariaDB-4479A1?style=for-the-badge&logo=mysql&logoColor=white)
 ![Razorpay](https://img.shields.io/badge/Razorpay-0C2451?style=for-the-badge&logo=razorpay&logoColor=white)
 
 > Part of the Urbix platform: **urbix-backend** (this repo) · **urbix-frontend** (storefront) · **urbix-admin** (admin panel)
@@ -14,7 +14,7 @@ REST API for **Urbix**, an e-commerce platform. Built with **TypeScript, Express
 
 ## 🧑‍💻 Tech Stack
 
-Node.js 20+, TypeScript (strict), Express 5, MongoDB + Mongoose 9, JWT, bcrypt, express-rate-limit, Nodemailer, otplib + qrcode (2FA), Razorpay.
+Node.js 20+, TypeScript (strict), Express 5, MySQL/MariaDB + Drizzle ORM (mysql2), JWT, bcrypt, express-rate-limit, Nodemailer, otplib + qrcode (2FA), Razorpay.
 
 ---
 
@@ -24,9 +24,10 @@ Node.js 20+, TypeScript (strict), Express 5, MongoDB + Mongoose 9, JWT, bcrypt, 
 urbix-backend/
 ├── src/
 │   ├── controllers/   # cart, category, order, payment, product, review, user
-│   ├── db/            # MongoDB connection
+│   ├── db/            # MySQL pool, transactions, Drizzle schema (db/schema), MongoDB→MySQL copy (db/copy)
+│   ├── domain/        # shared constants and types (order statuses, payment states, …)
 │   ├── middlewares/   # auth, admin auth, RBAC/ACL, rate limiting, sanitiser, body schemas, payment verification
-│   ├── models/        # Mongoose schemas
+│   ├── repositories/  # reusable queries per area
 │   ├── routes/        # /api/v1 routers
 │   ├── services/      # payment lifecycle, Razorpay settlement, reconciliation & expiry jobs, job locks
 │   ├── scripts/       # migrations, seeding and verification scripts
@@ -47,7 +48,7 @@ CORS → body parse (JSON / urlencoded, 16 KB) → cookie parser → NoSQL sanit
      → JWT auth (role loaded from DB) → role / ownership checks → body validation → controllers
 ```
 
-The sanitiser drops any object key that starts with `$` or contains `.`, at every depth, so request data can never become a MongoDB operator.
+The sanitiser drops any object key that starts with `$` or contains `.`, at every depth, so request data can never smuggle operator-style keys into queries or JSON columns.
 
 ---
 
@@ -117,7 +118,7 @@ Send the token in any of: a `token` header, `Authorization: Bearer <token>`, or 
 | `/order/verifyRazorpay`, `/payment/verify` | 30 / 15 min per account (`PAYMENT_VERIFY_RATE_LIMIT`) |
 | `POST /webhook` and the other webhook routes | Not rate limited (signature-verified; gateways retry deliveries) |
 
-`RATE_LIMIT_STORE=mongo` (the default when `NODE_ENV=production`) keeps counters in MongoDB so limits hold across every instance; `memory` counts per process.
+`RATE_LIMIT_STORE=mysql` (the default when `NODE_ENV=production`) keeps counters in MySQL so limits hold across every instance; `memory` counts per process.
 
 **Login lockout and known devices.** A successful login, admin login or registration sets an httpOnly, signed `login_device` cookie (180 days, path `/api/v1/user`) tied to that account. Failed logins from a browser holding a valid cookie are counted per device, separately from failures from unknown devices. So someone who types wrong passwords for another person's email on purpose only locks out unknown devices; the owner can still log in from a browser they have used before. The cookie is only sent when the frontend calls the API with credentials (axios `withCredentials: true`, fetch `credentials: 'include'`); without that, every login uses the shared per-account limit.
 
@@ -254,16 +255,6 @@ Email moderation tokens are single-use, stored only as a hash, and expire after 
 | --- | --- | --- | --- |
 | POST | `/subscribe` | Public | Subscribe an email (repeat subscriptions are a no-op) |
 
-**Shopping assistant** — `/api/v1/assistant` (Gemini; contract and setup in [docs/AI_ASSISTANT.md](docs/AI_ASSISTANT.md))
-
-| Method | Path | Access | Description |
-| --- | --- | --- | --- |
-| GET | `/status` | Public | `{ available }`: whether the assistant is configured (the widget hides itself when not) |
-| POST | `/session` | Public | Start a chat (guest or signed in) → `{ sessionId, token }`; send the token as `X-Chat-Session` |
-| GET | `/session` | Chat token | The chat so far, with live product cards |
-| POST | `/session/claim` | Logged in + chat token | After login: the guest chat becomes the shopper's and carries on |
-| POST | `/chat` | Chat token | `{ message }` → reply as Server-Sent Events (`text`, `status`, `products`, `action`, `done`, `error`) |
-
 ### Checkout
 
 `POST /checkout` (or `/order/checkout`, `/payment/checkout`), Buyer token:
@@ -350,7 +341,7 @@ Every 5 minutes (and from `/order/maintenance/release-expired` for Vercel Cron),
 1. **Reconcile**: for Razorpay payments still open after 2 minutes (and less than 3 days old), ask Razorpay for the order's payments and settle any that are captured or authorized, with the same checks as verification. This catches payments whose verify call and webhook were both lost.
 2. **Release expired**: cancel unpaid online orders past their payment window and restock them. Before cancelling a Razorpay order, Razorpay is asked whether it was paid. If it can't be reached, the order is left for the next run.
 
-Each job takes a lease lock in MongoDB (`joblocks` collection), so with several instances only one runs a job at a time. Calls to Razorpay have a 15 s timeout and are retried with exponential backoff and jitter on network errors, 429 and 5xx.
+Each job takes a lease lock in MySQL (`job_locks` table), so with several instances only one runs a job at a time. Calls to Razorpay have a 15 s timeout and are retried with exponential backoff and jitter on network errors, 429 and 5xx.
 
 ### Logs
 
@@ -377,7 +368,7 @@ Payment code logs JSON lines (`{"ts","level","event",...}`) with fields such as 
 
 Copy `.env.example` to `.env` and fill it in — `.env` is git-ignored.
 
-**Required** (the server refuses to start without them): `MONGODB_URI`, `JWT_TOKEN_SECRET`, `ADMIN_JWT_SECRET`
+**Required** (the server refuses to start without them): `DATABASE_URL`, `JWT_TOKEN_SECRET`, `ADMIN_JWT_SECRET` (`MONGODB_URI` is needed only by `npm run db:copy` and `npm run check:ids` until the cutover)
 
 **Recommended in production**
 
@@ -400,7 +391,7 @@ Copy `.env.example` to `.env` and fill it in — `.env` is git-ignored.
 | `REVIEW_LINK_TTL_DAYS` | `7` | Lifetime of email moderation links |
 | `JWT_TOKEN_EXPIRE` / `ADMIN_JWT_EXPIRE` | `7d` / `24h` | Token lifetimes |
 | `AUTH_CACHE_TTL_MS` | `15000` | How long a user's role is cached per instance |
-| `RATE_LIMIT_STORE` | `mongo` in production, else `memory` | Where rate-limit counters live |
+| `RATE_LIMIT_STORE` | `mysql` in production, else `memory` | Where rate-limit counters live |
 | `API_RATE_LIMIT` | `600` | General requests per 15 min per IP |
 | `CHECKOUT_RATE_LIMIT` / `PAYMENT_VERIFY_RATE_LIMIT` | `20` / `30` | Checkouts / payment verifications per 15 min per account |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` or `silent` |
@@ -415,10 +406,10 @@ All payments are in INR (there is no currency setting). There are no test switch
 
 ## 🛠️ Operational Notes
 
-- **Transactions**: checkout uses a MongoDB transaction when the server supports it (Atlas or any replica set). On a standalone MongoDB it falls back to explicit rollback: stock taken for a failed order is put back.
+- **Transactions**: checkout, stock changes, rating recalculation and imports run in MySQL transactions with row locks (`SELECT … FOR UPDATE`); deadlocks are retried. Pending migrations in `drizzle/` are applied on startup.
 - **Payment jobs**: long-lived servers (Render, `npm start`) reconcile payments and release expired online orders every 5 minutes; checkout also triggers them opportunistically. Job locks make this safe with several instances. On Vercel, schedule `/api/v1/order/maintenance/release-expired` with Vercel Cron and set `CRON_SECRET`.
 - **Super-admin email is reserved**: nobody can register `ADMIN_EMAIL`. If a non-admin account already holds it, the first successful env-password admin login reclaims it (makes it admin, replaces the password, removes its 2FA and signs out its sessions).
-- **Startup backfills**: each start runs idempotent backfills in the background: it moves existing payments and orders to `razorpayOrderId` / `razorpayPaymentId` and drops the old unique index on `orderNumber` (new orders have none), encrypts or hashes plaintext 2FA secrets and backup codes, and drops the old 30-day expiry index on `webhookevents` so the audit log is kept. Run `npm run backfill` to do it once by hand after a deploy.
+- **Startup backfills**: each start runs idempotent backfills in the background: it encrypts or hashes plaintext 2FA secrets and backup codes, re-encrypts secrets still under an older key, and refreshes the product search columns after a `SEARCH_VERSION` change. Run `npm run backfill` to do it once by hand after a deploy.
 - **Order deletion keeps money records**: `/order/delete` refuses orders that were paid or refunded, so payments stay on record.
 - **After deploying this version**: review-moderation links in emails sent earlier stop working (tokens are now hashed); moderate those reviews from the admin panel. Existing sessions keep working.
 
@@ -426,7 +417,7 @@ All payments are in INR (there is no currency setting). There are no test switch
 
 ## ▶️ Run Locally
 
-Requires **Node.js 20+** and a MongoDB instance (local or Atlas).
+Requires **Node.js 20+** and a MySQL 8 / MariaDB 10.6+ database (see [docs/DATABASE.md](docs/DATABASE.md)).
 
 ```bash
 git clone https://github.com/anshgangwar786/urbix-backend.git
@@ -444,7 +435,6 @@ npm run dev            # http://localhost:4000 (runs the TypeScript directly via
 | `npm run build` | Compile `src/` to `dist/` with `tsc` |
 | `npm run typecheck` | Type-check without emitting |
 | `npm start` | Start the compiled server (`dist/server.js`) — run `npm run build` first |
-| `npm run migrate:orders` | Migrate legacy order documents (after `npm run build`) |
 | `npm run backfill:category-emojis` | Add emojis to existing categories (after `npm run build`) |
 | `npm run backfill` | Encrypt legacy 2FA data (after `npm run build`; also runs at startup) |
 | `npm run seed:dummy-food` | Load the dummy food catalogue ([samples/dummy-food-products.csv](samples/dummy-food-products.csv), placeholder images, `DMY-` SKUs). `-- --dry-run` validates only, `-- --remove` deletes them again |
@@ -452,7 +442,17 @@ npm run dev            # http://localhost:4000 (runs the TypeScript directly via
 | `npm run catalog:generate` | Generate a large dummy catalogue (default 1200 products, `-- --count=5000 --seed=7`) as import-sized CSVs in `samples/generated/`. Load them with `npm run seed:dummy-food -- --file=samples/generated` |
 | `npm run products:export` | Write every product to `exports/products-<date>.csv` (git-ignored) in the bulk-upload format. `-- --out=file.csv`, `-- --category="Drinks"` |
 | `npm run products:import -- --file=x.csv` | Upload a CSV like `POST /product/bulk-upload`: rows with a `productId` update, others create. `--dry-run` to preview, `--create-categories` |
-| `npm run assistant -- <command>` | Shopping assistant: `index` creates the Atlas vector index, `embed` embeds new/changed products, `status`, `ask "question"` runs one question through the real model, `eval` scores the 50 test questions in `test/fixtures/assistantEval.json` |
+
+**MySQL (see [docs/DATABASE.md](docs/DATABASE.md))**
+
+| Script | Description |
+| --- | --- |
+| `npm run db:generate -- --name <change>` | After editing `src/db/schema/`: write a migration to `drizzle/` (adds table options and the FULLTEXT index drizzle-kit can't write) |
+| `npm run db:migrate` | Apply the migrations in `drizzle/` to `DATABASE_URL` |
+| `npm run check:ids` | Read-only: check every MongoDB ID is unique within its future table and fits `CHAR(24)` |
+| `npm run db:copy -- --dry-run` | Read and transform all store data from MongoDB, report problems, write nothing |
+| `npm run db:copy -- --replace` | Copy the store data from MongoDB into `DATABASE_URL` (wipes the store tables first), then verify counts and totals. Refuses a non-local host unless you add `--remote <host>` |
+| `npm run test:db` | Database tests against `TEST_DATABASE_URL` (a throwaway database per test file) |
 
 Other one-off scripts in `src/scripts/` can be run directly with `npx tsx src/scripts/<name>.ts`.
 
@@ -467,11 +467,10 @@ Production checklist:
 - `NODE_ENV=production` (hides internal error details, disables localhost CORS)
 - Strong, distinct `JWT_TOKEN_SECRET` and `ADMIN_JWT_SECRET`
 - `FRONTEND_URL` / `ADMIN_URL` set to the real deployed origins, and `BACKEND_URL` to this API's public URL
-- MongoDB Atlas network access allows the host's IPs (`0.0.0.0/0` on Render)
+- The MySQL host allows remote connections from the app's IPs (Hostinger: Remote MySQL), `DATABASE_SSL` set as the host requires
 - `RAZORPAY_KEY_ID` + `RAZORPAY_KEY_SECRET` (live keys) and `RAZORPAY_WEBHOOK_SECRET`; the webhook subscribed to `payment.authorized`, `payment.captured`, `payment.failed`, `order.paid`, `refund.processed` at `<BACKEND_URL>/webhook`
 - Alerts on the error-level log events listed under Logs
 - `TWO_FACTOR_ENCRYPTION_KEY` set, and `CRON_SECRET` + a Vercel Cron job if hosted on Vercel
-- MongoDB Atlas (replica set) so checkout runs in transactions
 
 ---
 

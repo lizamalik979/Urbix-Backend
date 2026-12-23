@@ -6,7 +6,9 @@ import {
     localDayKey,
     parseMarketingRange,
     resolveMarketingPeriod,
-    rollUpSeries
+    rollUpSeries,
+    utcOffsetMinutes,
+    utcOffsetSegments
 } from '../src/utils/marketingReport.js';
 
 const TZ = 'Asia/Kolkata';
@@ -81,6 +83,30 @@ describe('buckets', () => {
         assert.deepEqual(series, [
             { key: '2026-12-07', revenue: 0, units: 0, orders: 0 },
             { key: '2026-12-14', revenue: 150.01, units: 3, orders: 2 }
+        ]);
+    });
+});
+
+describe('UTC offsets (local times in SQL without time-zone tables)', () => {
+    test('offset of a zone at an instant', () => {
+        assert.equal(utcOffsetMinutes(new Date('2026-06-01T12:00:00Z'), 'Asia/Kolkata'), 330);
+        assert.equal(utcOffsetMinutes(new Date('2026-01-15T12:00:00Z'), 'Europe/London'), 0);
+        assert.equal(utcOffsetMinutes(new Date('2026-07-15T12:00:00Z'), 'Europe/London'), 60);
+        assert.equal(utcOffsetMinutes(new Date('2026-07-15T12:00:00Z'), 'America/New_York'), -240);
+        assert.equal(utcOffsetMinutes(new Date('2026-07-15T12:00:00Z'), 'Asia/Kathmandu'), 345);
+    });
+
+    test('a zone without daylight saving has one segment', () => {
+        const segments = utcOffsetSegments(new Date('2025-12-15T00:00:00Z'), new Date('2026-12-15T00:00:00Z'), 'Asia/Kolkata');
+        assert.deepEqual(segments, [{ until: null, offsetMinutes: 330 }]);
+    });
+
+    test('daylight-saving changes are found to the minute', () => {
+        const segments = utcOffsetSegments(new Date('2026-01-01T00:00:00Z'), new Date('2026-12-01T00:00:00Z'), 'Europe/London');
+        assert.deepEqual(segments, [
+            { until: new Date('2026-03-29T01:00:00Z'), offsetMinutes: 0 },
+            { until: new Date('2026-10-25T01:00:00Z'), offsetMinutes: 60 },
+            { until: null, offsetMinutes: 0 }
         ]);
     });
 });

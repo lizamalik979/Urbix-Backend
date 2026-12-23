@@ -1,49 +1,35 @@
-import dotenv from 'dotenv';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import mongoose from 'mongoose';
+/**
+ * Sets a default emoji on categories that don't have one yet (by slug, see utils/categoryEmojis.ts), in the
+ * database in DATABASE_URL. Categories with an emoji already chosen are left untouched, so it is safe to run
+ * again, e.g. after seeding a catalogue.
+ *
+ *   npm run backfill:category-emojis
+ */
+import 'dotenv/config';
+import { and, eq } from 'drizzle-orm';
+import { closeDb, db } from '../db/pool.js';
+import { changedRows } from '../db/tx.js';
+import { categories } from '../db/schema/catalog.js';
 import { DEFAULT_CATEGORY_EMOJIS } from '../utils/categoryEmojis.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-dotenv.config({ path: path.resolve(__dirname, '../../.env') });
-
-/**
- * Sets a default emoji on categories that don't have one yet.
- * Categories with an emoji already chosen are left untouched.
- */
-const backfill = async () => {
-    const uri = process.env.MONGODB_URI!;
-    const DB_NAME = process.env.DB_NAME || 'ecommerceDB';
-    let connectionString;
-    if (uri.includes('?')) {
-        const [base, query] = uri.split('?');
-        const cleanBase = base.replace(/\/+$/, '');
-        connectionString = cleanBase.endsWith(`/${DB_NAME}`) ? `${cleanBase}?${query}` : `${cleanBase}/${DB_NAME}?${query}`;
-    } else {
-        const cleanBase = uri.replace(/\/+$/, '');
-        connectionString = cleanBase.endsWith(`/${DB_NAME}`) ? cleanBase : `${cleanBase}/${DB_NAME}`;
-    }
-
-    await mongoose.connect(connectionString, { serverSelectionTimeoutMS: 8000 });
-    console.log('Connected to DB');
-
-    const collection = mongoose.connection.db!.collection('categories');
+const backfill = async (): Promise<number> => {
     let updated = 0;
-
     for (const [slug, emoji] of Object.entries(DEFAULT_CATEGORY_EMOJIS)) {
-        const result = await collection.updateOne(
-            { slug, $or: [{ emoji: { $exists: false } }, { emoji: '' }, { emoji: null }] },
-            { $set: { emoji } }
-        );
-        updated += result.modifiedCount;
+        const result = await db
+            .update(categories)
+            .set({ emoji })
+            .where(and(eq(categories.slug, slug), eq(categories.emoji, '')));
+        updated += changedRows(result);
     }
-
-    console.log(`Backfilled emoji on ${updated} categories.`);
-    await mongoose.disconnect();
+    return updated;
 };
 
-backfill().catch(err => {
+try {
+    const updated = await backfill();
+    console.log(`Backfilled emoji on ${updated} categories.`);
+} catch (err) {
     console.error(err);
-    process.exit(1);
-});
+    process.exitCode = 1;
+} finally {
+    await closeDb();
+}

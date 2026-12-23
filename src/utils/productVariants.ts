@@ -44,7 +44,7 @@ export interface CleanVariant {
     isDefault: boolean;
     position: number;
     images: string[];
-    /** The selling price (see models/product.model.ts). Null only for incomplete drafts. */
+    /** The selling price (see src/db/schema/products.ts). Null only for incomplete drafts. */
     price: number | null;
     mrp: number | null;
     costPrice: number | null;

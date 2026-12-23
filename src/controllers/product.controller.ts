@@ -1,32 +1,48 @@
+import { asc, count, desc, eq, sql, type SQL } from 'drizzle-orm'
+import type { Request } from 'express'
 import { asyncHandler } from '../utils/asyncHandler.js'
-import { Product } from '../models/product.model.js'
-import { Order, ORDER_FULFILLMENT_STATUSES, ORDER_STAGES } from '../models/order.model.js'
-import { Payment } from '../models/payment.model.js'
-import { Review } from '../models/review.model.js'
-import { Category, slugify } from '../models/category.model.js'
+import { db } from '../db/pool.js'
+import { affectedRows, withTransaction, type Executor } from '../db/tx.js'
+import { isValidId, newId } from '../db/ids.js'
+import { derivedProductColumns, saveProductSearchTerms } from '../db/productDerived.js'
+import { products, type NewProductRow, type ProductVariant as StoredVariant } from '../db/schema/products.js'
+import { orders, orderItems, payments } from '../db/schema/commerce.js'
+import { reviews } from '../db/schema/catalog.js'
+import { ORDER_FULFILLMENT_STATUSES, ORDER_STAGES } from '../domain/orders.js'
 import { findSubCategory } from '../utils/subCategories.js'
 import { ApiResponse } from '../utils/ApiResponse.js'
 import { ApiError } from '../utils/ApiError.js'
-import mongoose, { isValidObjectId, type SortOrder } from 'mongoose'
-import { VARIANT_SEPARATOR, getEffectiveAttributes, type ProductAttribute, type VariantImageLink } from '../utils/variantPricing.js'
-import { escapeRegex, getPagination, buildPagination } from '../utils/validate.js'
+import { VARIANT_SEPARATOR, getEffectiveAttributes, type PricingProduct, type ProductAttribute, type VariantImageLink } from '../utils/variantPricing.js'
+import { getPagination, buildPagination } from '../utils/validate.js'
 import {
     DEFAULT_PRODUCT_SORT,
     PRODUCT_SORTS,
-    RELEVANCE_SORT,
     offerFilters,
     productListFilter,
+    productOrderBy,
     productSortKey,
+    relevanceOrderBy,
+    sortColumn,
     stockFilter,
-    toMongoSort
+    whereAll
 } from '../utils/productListFilters.js'
-import { afterCondition, andFilter, cursorAfter, decodeCursor } from '../utils/keysetPaging.js'
-import { filterKey, productCounts, textSearchHits } from '../services/productListCache.js'
-import { PRODUCT_CARD_PROJECTION } from '../utils/productCard.js'
-import { catalogSearchFilter, cleanSearchQuery, looksLikeSku, normaliseSku, searchRankStages } from '../utils/productSearch.js'
+import { cursorAfter, decodeCursor, sqlAfter } from '../utils/keysetPaging.js'
+import { clearProductListCache, filterKey, productCounts, textSearchHits } from '../services/productListCache.js'
+import { PRODUCT_CARD_COLUMNS, toProductCard, type ProductCardRow } from '../utils/productCard.js'
+import {
+    catalogSearchFilter,
+    cleanSearchQuery,
+    escapeLike,
+    fullTextMatch,
+    fullTextQuery,
+    hasSku,
+    looksLikeSku,
+    normaliseSku,
+    searchRankSql
+} from '../utils/productSearch.js'
+import { findCategoryWithSubs, findProduct, findProducts, productsWithSkus, type ProductJson } from '../repositories/products.js'
 import { resolveRequestUser } from '../middlewares/auth.js'
 import { extractToken } from '../utils/tokenBlacklist.js'
-import type { Request } from 'express'
 import {
     describeIssues,
     parseVariantList,
@@ -50,9 +66,6 @@ interface VariantPriceEntry {
     value: string;
     priceDelta: number;
 }
-
-type Filter = Record<string, unknown>;
-type SortSpec = Record<string, SortOrder | { $meta: 'textScore' }>;
 
 /**
  * Validate the variant → image links sent by the admin form.
@@ -86,8 +99,9 @@ const resolveVariantImages = (raw: unknown, attributes: ProductAttribute[], fina
 };
 
 /**
- * Option values become cart keys (`cartData.<productId>.<label>`) and sizeStock keys, and labels are
- * joined with " / ", so "." (Mongo path separator), a leading "$" and " / " would corrupt carts.
+ * Option values become cart labels and sizeStock keys, and labels are joined with " / ", so " / " would corrupt
+ * carts. "." and a leading "$" (MongoDB path characters when carts lived there) stay refused, so every stored
+ * label keeps working with older clients and the CSV round trip.
  */
 const assertSafeOptionText = (text: string, kind: string) => {
     if (text.includes('.') || text.startsWith('$') || text.includes(VARIANT_SEPARATOR.trim())) {
@@ -319,16 +333,12 @@ const parseVariants = (raw: unknown): unknown[] | undefined => {
  */
 const checkSkusAcrossCatalogue = async (
     { variants, indexes, issues }: ResolveVariantsResult,
-    excludeProductId: mongoose.Types.ObjectId | null
+    excludeProductId: string | null,
+    exec: Executor = db
 ): Promise<void> => {
     const skus = Array.from(new Set(variants.map((v) => v.sku).filter(Boolean)));
     if (skus.length === 0) return;
-    const filter: Filter = { 'variants.sku': { $in: skus } };
-    if (excludeProductId) filter._id = { $ne: excludeProductId };
-    const others = await Product.find(filter)
-        .collation({ locale: 'en', strength: 2 })
-        .select('name variants.sku')
-        .lean<{ name: string; variants?: { sku?: string }[] }[]>();
+    const others = await productsWithSkus(skus, excludeProductId, exec);
     const owner = new Map<string, string>();
     for (const other of others) {
         for (const v of other.variants || []) if (v.sku) owner.set(v.sku.toLowerCase(), other.name);
@@ -369,16 +379,14 @@ const parseImageUrls = (raw: unknown): string[] | undefined => {
  * Checks a product's `subCategory` against the sub-categories of its category and returns the name to store
  * ('' = none; sending "" clears it). Accepts the sub-category's name in any case, or its slug.
  */
-const resolveSubCategory = async (category: string, value: unknown): Promise<string> => {
+const resolveSubCategory = async (category: string, value: unknown, exec: Executor = db): Promise<string> => {
     const wanted = readText(value, 'subCategory', { max: 100 });
     if (!wanted) return '';
-    const found = await Category.findOne({ $or: [{ name: category }, { slug: slugify(category) }] })
-        .select('name subCategories')
-        .lean();
+    const found = await findCategoryWithSubs(exec, category);
     if (!found) {
         throw new ApiError(400, `Category '${category}' doesn't exist, so it can't have the sub-category '${wanted}'`);
     }
-    const sub = findSubCategory(found.subCategories ?? [], wanted);
+    const sub = findSubCategory(found.subCategories, wanted);
     if (!sub) {
         throw new ApiError(400, `'${wanted}' is not a sub-category of '${found.name}'. Add it to the category first.`);
     }
@@ -391,7 +399,10 @@ const resolveSubCategory = async (category: string, value: unknown): Promise<str
  * a product it updates), so both apply exactly the same rules.
  * Throws ApiError(400); variant problems carry the issues (by index into `variants`) as `errors`.
  */
-const prepareNewProduct = async (rawBody: unknown, { excludeProductId = null }: { excludeProductId?: mongoose.Types.ObjectId | null } = {}) => {
+const prepareNewProduct = async (
+    rawBody: unknown,
+    { excludeProductId = null, exec = db }: { excludeProductId?: string | null; exec?: Executor } = {}
+) => {
     const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
 
     const name = readText(body.name, 'name', { required: true, max: 200 });
@@ -401,7 +412,7 @@ const prepareNewProduct = async (rawBody: unknown, { excludeProductId = null }: 
     // With variants the product price is derived from them, so a base price is optional
     let price = readNumber(body.price, 'price', { required: !variantsSent, min: 0, max: MAX_PRICE }) ?? 0;
     const category = readText(body.category, 'category', { required: true, max: 100 });
-    const subCategory = await resolveSubCategory(category as string, body.subCategory);
+    const subCategory = await resolveSubCategory(category as string, body.subCategory, exec);
     const discount = readNumber(body.discount, 'discount', { min: 0, max: 100 }) ?? 0;
     const stockInput = readNumber(body.stock, 'stock', { min: 0, max: 10_000_000, integer: true });
     const bestseller = readBoolean(body.bestseller) ?? false;
@@ -428,7 +439,7 @@ const prepareNewProduct = async (rawBody: unknown, { excludeProductId = null }: 
     }
     const resolved = resolveVariants(sentVariants, effectiveAttributes, images, { defaultPrice: price > 0 ? price : null });
     // excludeProductId: the CSV import replacing a product's data checks SKUs against every other product
-    await checkSkusAcrossCatalogue(resolved, excludeProductId);
+    await checkSkusAcrossCatalogue(resolved, excludeProductId, exec);
     assertNoVariantIssues(resolved.issues, sentVariants);
     const variants: CleanVariant[] = resolved.variants;
 
@@ -479,9 +490,24 @@ const prepareNewProduct = async (rawBody: unknown, { excludeProductId = null }: 
 
 export type NewProductData = Awaited<ReturnType<typeof prepareNewProduct>>;
 
+/** The products row for new product data (with its derived search columns). */
+const newProductRow = (id: string, data: NewProductData): NewProductRow => ({
+    _id: id,
+    ...data,
+    variants: data.variants as unknown as StoredVariant[],
+    ...derivedProductColumns(data.name, data.variants)
+});
+
 // Function for add product (Dynamic attributes & any product type)
 const addProducts = asyncHandler(async (req, res) => {
-    const productData = await Product.create(await prepareNewProduct(req.body));
+    const data = await prepareNewProduct(req.body);
+    const id = newId();
+    const productData = await withTransaction(async (tx) => {
+        await tx.insert(products).values(newProductRow(id, data));
+        await saveProductSearchTerms(tx, id, data.name, data.variants);
+        return findProduct(tx, id);
+    });
+    clearProductListCache();
 
     res.status(200).json(
         new ApiResponse(200, productData, "Product Added Successfully")
@@ -490,12 +516,12 @@ const addProducts = asyncHandler(async (req, res) => {
 
 /**
  * How deep numbered paging may go, in products (PRODUCT_LIST_MAX_OFFSET, default 5,000). Past it a client gets a
- * 400 and should switch to cursor paging: skip/limit reads and discards every row before the page.
+ * 400 and should switch to cursor paging: LIMIT/OFFSET reads and discards every row before the page.
  */
 const MAX_LIST_OFFSET = Math.max(100, Number(process.env.PRODUCT_LIST_MAX_OFFSET) || 5000);
 
 /**
- * Whether this list request gets full product documents. Only a signed-in admin does (the admin panel's list,
+ * Whether this list request gets full products. Only a signed-in admin does (the admin panel's list,
  * dashboard and categories pages need stock, SKUs and every variant field); everyone else gets card fields.
  * Requests without a token skip the lookup, and a bad token just means card fields, never an error.
  */
@@ -505,42 +531,31 @@ const wantsFullProducts = async (req: Request): Promise<boolean> => {
     return user?.role === 'admin';
 };
 
-/**
- * One page of products. Card mode selects PRODUCT_CARD_PROJECTION and skips building Mongoose documents
- * (lean), which is most of the cost of a listing; full mode returns documents as before.
- */
+/** One page of products: full products (admins), or only the card fields (utils/productCard.ts). */
 const findProductPage = async (
-    filter: Filter,
-    sort: SortSpec,
-    { skip = 0, limit, rankBy }: { skip?: number; limit: number; rankBy?: string | null },
+    where: SQL | undefined,
+    orderBy: SQL[],
+    { offset = 0, limit }: { offset?: number; limit: number },
     full: boolean
-) => {
-    // Catalogue search, best match first (admin only, so always full documents). Hydrated, so the JSON is the
-    // same as Product.find's: no `search` fields and no rank.
-    if (rankBy) {
-        const rows = await Product.aggregate([
-            { $match: filter },
-            ...searchRankStages(rankBy),
-            { $skip: skip },
-            { $limit: limit },
-            { $project: { search: 0, _searchRank: 0 } }
-        ]);
-        return rows.map((row) => Product.hydrate(row));
-    }
-    const query = Product.find(filter).sort(sort).skip(skip).limit(limit);
-    return full ? query.exec() : query.select(PRODUCT_CARD_PROJECTION).lean().exec();
+): Promise<Record<string, unknown>[]> => {
+    if (full) return findProducts(db, { where, orderBy, limit, offset });
+    const query = db.select(PRODUCT_CARD_COLUMNS).from(products).where(where).orderBy(...orderBy).limit(limit);
+    const rows = offset > 0 ? await query.offset(offset) : await query;
+    return (rows as unknown as ProductCardRow[]).map(toProductCard);
 };
 
-/** A list row as a plain object, whether it came back as a document or lean. */
-const plainRow = (row: unknown): Record<string, unknown> | undefined => {
-    if (!row || typeof row !== 'object') return undefined;
-    const withToObject = row as { toObject?: () => Record<string, unknown> };
-    return typeof withToObject.toObject === 'function' ? withToObject.toObject() : (row as Record<string, unknown>);
-};
+/** Products matching `where`, from the 60 s count cache. */
+const countProducts = (where: SQL | undefined): Promise<number> =>
+    productCounts.get(filterKey(where), async () => {
+        const [row] = await db.select({ n: count() }).from(products).where(where);
+        return Number(row?.n ?? 0);
+    });
 
-/** Products matching `filter`, from the 60 s count cache. */
-const countProducts = (filter: Filter): Promise<number> =>
-    productCounts.get(filterKey(filter), () => Product.countDocuments(filter));
+/** Whether any product matches `where`. */
+const anyProduct = async (where: SQL | undefined): Promise<boolean> => {
+    const rows = await db.select({ _id: products._id }).from(products).where(where).limit(1);
+    return rows.length > 0;
+};
 
 /**
  * GET /product/list: the catalogue, filtered, searched and sorted on the server.
@@ -557,9 +572,11 @@ const countProducts = (filter: Filter): Promise<number> =>
  *   neither           legacy: up to 500 products (PRODUCT_LIST_MAX). Deprecated; kept for old clients.
  *
  * Each product has only the card fields (utils/productCard.ts) unless the caller is a signed-in admin, who gets
- * full documents (sent with Cache-Control: private, no-store).
+ * full products (sent with Cache-Control: private, no-store).
  *
- * search=… uses the full-text index, falling back to a case-insensitive name match when nothing matches.
+ * search=… uses the FULLTEXT index (utils/productSearch.ts fullTextQuery), falling back to a case-insensitive
+ * name match when nothing matches. Without a sort, numbered and legacy pages come by relevance, newest first
+ * among equals.
  *
  * search=…&searchMode=catalog (signed-in admins; others get the full-text search): name or SKU search instead
  * (utils/productSearch.ts). Every word must start a word of the name or be part of a SKU; a query that is exactly
@@ -568,37 +585,43 @@ const countProducts = (filter: Filter): Promise<number> =>
  */
 const listProducts = asyncHandler(async (req, res) => {
     const q = (req.query || {}) as Record<string, unknown>;
-    const filter: Filter = productListFilter(q);
+    const conditions: SQL[] = productListFilter(q);
     const cursorMode = q.cursor !== undefined;
     const full = await wantsFullProducts(req);
     if (full) res.setHeader('Cache-Control', 'private, no-store');
 
     const sortKey = productSortKey(q.sort);
     const sort = PRODUCT_SORTS[sortKey ?? DEFAULT_PRODUCT_SORT];
-    let sortSpec: SortSpec = toMongoSort(sort);
+    let orderBy: SQL[] = productOrderBy(sort);
 
     const search = cleanSearchQuery(q.search);
-    // Set when the page is ranked by catalogue-search relevance rather than a sort
-    let rankBy: string | null = null;
     if (search && q.searchMode === 'catalog' && full) {
         // Nothing searchable (only punctuation): match nothing rather than everything
-        let condition: Filter = catalogSearchFilter(search) ?? { _id: null };
+        let condition: SQL = catalogSearchFilter(search) ?? sql`FALSE`;
         if (looksLikeSku(search)) {
-            const exact = { 'search.skus': normaliseSku(search) };
-            if (await Product.exists({ ...filter, ...exact })) condition = exact;
+            const exact = hasSku(normaliseSku(search));
+            if (await anyProduct(whereAll([...conditions, exact]))) condition = exact;
         }
-        Object.assign(filter, condition);
-        if ((q.sort === 'relevance' || !sortKey) && !cursorMode) rankBy = search;
+        conditions.push(condition);
+        if ((q.sort === 'relevance' || !sortKey) && !cursorMode) {
+            orderBy = [sql`${searchRankSql(search)} ASC`, desc(products.date), desc(products._id)];
+        }
     } else if (search) {
-        const textFilter = { ...filter, $text: { $search: search } };
-        const textHits = await textSearchHits.get(filterKey(textFilter), async () => Boolean(await Product.exists(textFilter)));
-        if (textHits) {
-            Object.assign(filter, textFilter);
-            if (!sortKey && !cursorMode) sortSpec = RELEVANCE_SORT;
+        const textQuery = fullTextQuery(search);
+        const match = textQuery ? fullTextMatch(textQuery) : null;
+        let textHits = false;
+        if (match) {
+            const textWhere = whereAll([...conditions, match]);
+            textHits = await textSearchHits.get(filterKey(textWhere), () => anyProduct(textWhere));
+        }
+        if (match && textHits) {
+            conditions.push(match);
+            if (!sortKey && !cursorMode) orderBy = relevanceOrderBy(match);
         } else {
-            filter.name = { $regex: escapeRegex(search), $options: 'i' };
+            conditions.push(sql`${products.name} LIKE ${`%${escapeLike(search)}%`}`);
         }
     }
+    const where = whereAll(conditions);
 
     // Cursor ("load more") mode: limit+1 rows tell us whether there is a next page, so no count is needed
     if (cursorMode) {
@@ -607,22 +630,22 @@ const listProducts = asyncHandler(async (req, res) => {
         }
         const { limit } = getPagination(q, { defaultLimit: 20, maxLimit: 100 });
         const after = decodeCursor(q.cursor, sortKey ?? DEFAULT_PRODUCT_SORT);
-        const pageFilter = after ? andFilter(filter, afterCondition(sort, after)) : filter;
+        const pageWhere = after ? whereAll([where, sqlAfter(sortColumn(sort), products._id, sort.direction, after)]) : where;
 
         const [rows, total] = await Promise.all([
-            findProductPage(pageFilter, sortSpec, { limit: limit + 1 }, full),
-            q.withTotal === 'true' ? countProducts(filter) : Promise.resolve(undefined)
+            findProductPage(pageWhere, orderBy, { limit: limit + 1 }, full),
+            q.withTotal === 'true' ? countProducts(where) : Promise.resolve(undefined)
         ]);
         const hasNextPage = rows.length > limit;
-        const products = hasNextPage ? rows.slice(0, limit) : rows;
+        const page = hasNextPage ? rows.slice(0, limit) : rows;
         const pagination = {
             limit,
             hasNextPage,
-            nextCursor: hasNextPage ? cursorAfter(plainRow(products.at(-1)), sort, sortKey ?? DEFAULT_PRODUCT_SORT) : null,
+            nextCursor: hasNextPage ? cursorAfter(page.at(-1), sort, sortKey ?? DEFAULT_PRODUCT_SORT) : null,
             ...(total !== undefined && { total })
         };
         return res.status(200).json(
-            new ApiResponse(200, products, products.length === 0 ? "No products found" : "Products fetched successfully", pagination)
+            new ApiResponse(200, page, page.length === 0 ? "No products found" : "Products fetched successfully", pagination)
         );
     }
 
@@ -634,55 +657,71 @@ const listProducts = asyncHandler(async (req, res) => {
             throw new ApiError(400, `page can be at most ${maxPage} with limit=${limit}. Use cursor paging to go further.`);
         }
 
-        const [total, products] = await Promise.all([
-            countProducts(filter),
-            findProductPage(filter, sortSpec, { skip, limit, rankBy }, full)
+        const [total, list] = await Promise.all([
+            countProducts(where),
+            findProductPage(where, orderBy, { offset: skip, limit }, full)
         ]);
         const meta = buildPagination(total, page, limit);
         const pagination = { ...meta, currentPage: page, pageSize: limit, maxPage };
 
         const responsePayload = q.paginate === 'true'
-            ? { products, total, totalPages: meta.totalPages, currentPage: page, pageSize: limit }
-            : products;
+            ? { products: list, total, totalPages: meta.totalPages, currentPage: page, pageSize: limit }
+            : list;
 
         return res.status(200).json(
-            new ApiResponse(200, responsePayload, products.length === 0 ? "No products found" : "Products fetched successfully", pagination)
+            new ApiResponse(200, responsePayload, list.length === 0 ? "No products found" : "Products fetched successfully", pagination)
         );
     }
 
     // Legacy mode (no page, no cursor): capped so one request can't load the whole catalogue. Deprecated.
     const cap = Math.max(1, Number(process.env.PRODUCT_LIST_MAX) || 500);
-    const [total, products] = await Promise.all([
-        countProducts(filter),
-        findProductPage(filter, sortSpec, { limit: cap, rankBy }, full)
+    const [total, list] = await Promise.all([
+        countProducts(where),
+        findProductPage(where, orderBy, { limit: cap }, full)
     ]);
     const pagination = {
         ...buildPagination(total, 1, cap),
         currentPage: 1,
-        pageSize: products.length,
-        truncated: total > products.length
+        pageSize: list.length,
+        truncated: total > list.length
     };
 
     res.setHeader('Deprecation', 'true');
     res.status(200).json(
-        new ApiResponse(200, products, products.length === 0 ? "Products list is empty" : "Products Fetched Successfully", pagination)
+        new ApiResponse(200, list, list.length === 0 ? "Products list is empty" : "Products Fetched Successfully", pagination)
     );
 });
+
+/** The product id sent in a body or URL, lowercased; a 400 with `message` when it isn't one. */
+const productIdOf = (value: unknown, message: string): string => {
+    if (typeof value !== 'string' || !isValidId(value)) throw new ApiError(400, message);
+    return value.toLowerCase();
+};
 
 /**
  * GET /product/:id/edit (admin): one product with every field the edit form needs. Never cached.
  */
 const getProductForEdit = asyncHandler(async (req, res) => {
-    const id = req.params.id;
-    if (typeof id !== 'string' || !isValidObjectId(id)) {
-        throw new ApiError(400, "Invalid Product ID");
-    }
-    const product = await Product.findById(id);
+    const id = productIdOf(req.params.id, "Invalid Product ID");
+    const product = await findProduct(db, id);
     if (!product) throw new ApiError(404, "Product not found");
 
     res.setHeader('Cache-Control', 'no-store');
     res.status(200).json(new ApiResponse(200, product, "Product fetched successfully"));
 });
+
+/** A JSON value from raw SQL (MariaDB returns JSON columns as text). */
+const parsedJson = (value: unknown): unknown => {
+    if (typeof value !== 'string') return value;
+    try {
+        return JSON.parse(value);
+    } catch {
+        return value;
+    }
+};
+
+/** Rows of a raw `db.execute` result. */
+const rawRows = <T>(result: unknown): T[] => (Array.isArray(result) && Array.isArray(result[0]) ? result[0] : []) as T[];
 
 /**
  * GET /product/stats?lowStock=10 (admin): catalogue counts for the admin's quick views and categories page.
@@ -690,45 +729,73 @@ const getProductForEdit = asyncHandler(async (req, res) => {
  *   totals      all, in stock (above lowStock), low (1..lowStock), out (0 or less), on sale, bestsellers.
  *               Built from the same filters as /product/list (minStock, maxStock, minDiscount=1, bestseller),
  *               so a count always equals the total of the list it opens.
- *   byCategory  per category name (including names no category has): products, in/low/out, units on hand,
- *               lowest and highest sale price, and up to 4 products (name order) for preview thumbnails.
+ *   byCategory  per category name (including names no category has; names that differ only in case are
+ *               separate, as before): products, in/low/out, units on hand, lowest and highest sale price, and up
+ *               to 4 products (name order) for preview thumbnails.
  */
 const getProductStats = asyncHandler(async (req, res) => {
     const lowStock = Math.min(10_000, Math.max(1, Math.floor(Number(req.query.lowStock)) || 10));
-    const filters = {
-        all: {},
+    const filters: Record<string, SQL[]> = {
+        all: [],
         inStock: stockFilter({ minStock: String(lowStock + 1) }),
         lowStock: stockFilter({ minStock: '1', maxStock: String(lowStock) }),
-        outOfStock: { stock: { $lte: 0 } },
+        outOfStock: [sql`${products.stock} <= 0`],
         onSale: offerFilters({ minDiscount: '1' }),
         bestseller: offerFilters({ bestseller: 'true' })
     };
-    const salePrice = {
-        $floor: { $add: [{ $multiply: ['$price', { $subtract: [1, { $divide: [{ $ifNull: ['$discount', 0] }, 100] }] }] }, 0.5] }
-    };
-    const countIf = (condition: unknown) => ({ $sum: { $cond: [condition, 1, 0] } });
+    // Category names compare byte for byte, as MongoDB grouped and sorted them
+    const categoryKey = sql`${products.category} COLLATE utf8mb4_bin`;
+    const salePrice = sql`FLOOR(${products.price} * (1 - ${products.discount} / 100) + 0.5)`;
 
-    const [totalsList, byCategory] = await Promise.all([
-        Promise.all(Object.entries(filters).map(async ([key, f]) => [key, await countProducts(f)] as const)),
-        Product.aggregate([
-            { $sort: { name: 1, _id: 1 } },
-            {
-                $group: {
-                    _id: '$category',
-                    total: { $sum: 1 },
-                    inStock: countIf({ $gt: ['$stock', lowStock] }),
-                    lowStock: countIf({ $and: [{ $gt: ['$stock', 0] }, { $lte: ['$stock', lowStock] }] }),
-                    outOfStock: countIf({ $lte: ['$stock', 0] }),
-                    units: { $sum: { $max: [{ $ifNull: ['$stock', 0] }, 0] } },
-                    minPrice: { $min: salePrice },
-                    maxPrice: { $max: salePrice },
-                    preview: { $firstN: { n: 4, input: { _id: '$_id', name: '$name', image: { $first: '$image' } } } }
-                }
-            },
-            { $project: { _id: 0, category: '$_id', total: 1, inStock: 1, lowStock: 1, outOfStock: 1, units: 1, minPrice: 1, maxPrice: 1, preview: 1 } },
-            { $sort: { category: 1 } }
-        ])
+    const [totalsList, groups, previewResult] = await Promise.all([
+        Promise.all(Object.entries(filters).map(async ([key, f]) => [key, await countProducts(whereAll(f))] as const)),
+        // Grouped on a derived table: MariaDB's ONLY_FULL_GROUP_BY doesn't match a GROUP BY expression to the same
+        // expression in the select list
+        db.execute(sql`
+            SELECT category_key AS category, COUNT(*) AS total,
+                   SUM(stock > ${lowStock}) AS inStock,
+                   SUM(stock > 0 AND stock <= ${lowStock}) AS lowStock,
+                   SUM(stock <= 0) AS outOfStock,
+                   SUM(GREATEST(stock, 0)) AS units,
+                   MIN(sale_price) AS minPrice,
+                   MAX(sale_price) AS maxPrice
+            FROM (
+                SELECT ${categoryKey} AS category_key, ${products.stock} AS stock, ${salePrice} AS sale_price FROM ${products}
+            ) priced
+            GROUP BY category_key
+            ORDER BY category_key`),
+        // The first 4 products of each category in name order (then id)
+        db.execute(sql`
+            SELECT id, name, image, category_key FROM (
+                SELECT ${products._id} AS id, ${products.name} AS name, ${products.image} AS image,
+                       ${categoryKey} AS category_key,
+                       ROW_NUMBER() OVER (PARTITION BY ${categoryKey} ORDER BY ${products.name} COLLATE utf8mb4_bin, ${products._id}) AS rn
+                FROM ${products}
+            ) ranked
+            WHERE rn <= 4
+            ORDER BY rn`)
     ]);
+
+    const previews = new Map<string, Record<string, unknown>[]>();
+    for (const row of rawRows<{ id: string; name: string; image: unknown; category_key: string }>(previewResult)) {
+        const images = parsedJson(row.image);
+        const item: Record<string, unknown> = { _id: row.id, name: row.name };
+        if (Array.isArray(images) && images.length > 0) item.image = images[0];
+        const key = String(row.category_key);
+        previews.set(key, [...(previews.get(key) ?? []), item]);
+    }
+    type CategoryGroup = { category: string; total: number; inStock: number; lowStock: number; outOfStock: number; units: number; minPrice: number; maxPrice: number };
+    const byCategory = rawRows<CategoryGroup>(groups).map((g) => ({
+        category: g.category,
+        total: Number(g.total),
+        inStock: Number(g.inStock),
+        lowStock: Number(g.lowStock),
+        outOfStock: Number(g.outOfStock),
+        units: Number(g.units),
+        minPrice: Number(g.minPrice),
+        maxPrice: Number(g.maxPrice),
+        preview: previews.get(String(g.category)) ?? []
+    }));
 
     res.setHeader('Cache-Control', 'no-store');
     res.status(200).json(new ApiResponse(200, {
@@ -741,135 +808,150 @@ const getProductStats = asyncHandler(async (req, res) => {
 // Function for updating product (Full CRUD Support)
 const updateProduct = asyncHandler(async (req, res) => {
     const body = req.body || {};
-    const targetId = body.id || body.productId;
+    const id = productIdOf(body.id || body.productId, "Invalid Product ID");
 
-    if (typeof targetId !== 'string' || !isValidObjectId(targetId)) {
-        throw new ApiError(400, "Invalid Product ID");
-    }
+    // The row stays locked from the read to the write, so a stock reservation made meanwhile isn't overwritten
+    const updated = await withTransaction(async (tx) => {
+        const stored = await findProduct(tx, id, { forUpdate: true });
+        if (!stored) {
+            throw new ApiError(404, "Product not found");
+        }
+        const product: ProductJson = { ...stored, sizeStock: { ...(stored.sizeStock || {}) } };
 
-    const product = await Product.findById(targetId);
-    if (!product) {
-        throw new ApiError(404, "Product not found");
-    }
+        const name = readText(body.name, 'name', { max: 200 });
+        const description = body.description !== undefined ? (readText(body.description, 'description', { max: 5000 }) ?? '') : undefined;
+        const price = readNumber(body.price, 'price', { min: 0, max: MAX_PRICE });
+        const category = readText(body.category, 'category', { max: 100 });
+        const discount = readNumber(body.discount, 'discount', { min: 0, max: 100 });
+        const stockInput = readNumber(body.stock, 'stock', { min: 0, max: 10_000_000, integer: true });
+        const bestseller = readBoolean(body.bestseller);
+        const parsedAttributes = parseJsonField(body.attributes, 'attributes');
+        const legacySizes = parseLegacySizes(body.sizes);
+        const images = parseImageUrls(body.images);
+        // When sent, replaces all specifications (fields left out are cleared); otherwise they're kept
+        const specifications = body.specifications !== undefined ? cleanSpecifications(body.specifications) : undefined;
 
-    const name = readText(body.name, 'name', { max: 200 });
-    const description = body.description !== undefined ? (readText(body.description, 'description', { max: 5000 }) ?? '') : undefined;
-    const price = readNumber(body.price, 'price', { min: 0, max: MAX_PRICE });
-    const category = readText(body.category, 'category', { max: 100 });
-    const discount = readNumber(body.discount, 'discount', { min: 0, max: 100 });
-    const stockInput = readNumber(body.stock, 'stock', { min: 0, max: 10_000_000, integer: true });
-    const bestseller = readBoolean(body.bestseller);
-    const parsedAttributes = parseJsonField(body.attributes, 'attributes');
-    const legacySizes = parseLegacySizes(body.sizes);
-    const images = parseImageUrls(body.images);
-    // When sent, replaces all specifications (fields left out are cleared); otherwise they're kept
-    const specifications = body.specifications !== undefined ? cleanSpecifications(body.specifications) : undefined;
+        // Apply field updates to the product (not saved yet)
+        if (name) product.name = name;
+        if (description !== undefined) product.description = description;
+        if (price !== undefined) product.price = price;
+        const previousCategory = product.category;
+        if (category) product.category = category;
+        if (body.subCategory !== undefined) {
+            product.subCategory = await resolveSubCategory(product.category, body.subCategory, tx);
+        } else if (product.category !== previousCategory) {
+            // The old sub-category belongs to the old category
+            product.subCategory = '';
+        }
+        if (bestseller !== undefined) product.bestseller = bestseller;
+        if (discount !== undefined) product.discount = discount;
+        if (parsedAttributes !== undefined) product.attributes = cleanAttributes(parsedAttributes);
+        if (legacySizes !== undefined) product.sizes = legacySizes;
+        if (specifications !== undefined) product.specifications = specifications;
 
-    // Apply field updates to the document (not saved yet)
-    if (name) product.name = name;
-    if (description !== undefined) product.description = description;
-    if (price !== undefined) product.price = price;
-    const previousCategory = product.category;
-    if (category) product.category = category;
-    if (body.subCategory !== undefined) {
-        product.subCategory = await resolveSubCategory(product.category, body.subCategory);
-    } else if (product.category !== previousCategory) {
-        // The old sub-category belongs to the old category
-        product.subCategory = '';
-    }
-    if (bestseller !== undefined) product.bestseller = bestseller;
-    if (discount !== undefined) product.discount = discount;
-    if (parsedAttributes !== undefined) product.attributes = cleanAttributes(parsedAttributes) as unknown as typeof product.attributes;
-    if (legacySizes !== undefined) product.sizes = legacySizes;
-    if (specifications !== undefined) product.specifications = specifications as unknown as typeof product.specifications;
+        const effectiveAttributes = getEffectiveAttributes(product as PricingProduct);
+        const sizeValues = sizeValuesOf(product.attributes?.length ? product.attributes : [{ name: 'Size', values: (product.sizes || []) as string[] }]);
+        const sizeStockInput = parseSizeStock(body.sizeStock, sizeValues);
 
-    const effectiveAttributes = getEffectiveAttributes(product);
-    const sizeValues = sizeValuesOf(product.attributes?.length ? product.attributes : [{ name: 'Size', values: (product.sizes || []) as string[] }]);
-    const sizeStockInput = parseSizeStock(body.sizeStock, sizeValues);
-
-    if (sizeStockInput && Object.keys(sizeStockInput.map).length > 0) {
-        // Per-size stock wins; the total is their sum so the two never disagree
-        product.sizeStock = new Map(Object.entries(sizeStockInput.map));
-        product.stock = sizeStockInput.total;
-    } else {
-        if (sizeStockInput) product.sizeStock = new Map<string, number>();
-        if (stockInput !== undefined) product.stock = stockInput;
-        // Drop per-size counts for sizes the product no longer has
-        if (product.sizeStock instanceof Map) {
-            for (const key of [...product.sizeStock.keys()]) {
-                if (!sizeValues.includes(key)) product.sizeStock.delete(key);
+        if (sizeStockInput && Object.keys(sizeStockInput.map).length > 0) {
+            // Per-size stock wins; the total is their sum so the two never disagree
+            product.sizeStock = { ...sizeStockInput.map };
+            product.stock = sizeStockInput.total;
+        } else {
+            if (sizeStockInput) product.sizeStock = {};
+            if (stockInput !== undefined) product.stock = stockInput;
+            // Drop per-size counts for sizes the product no longer has
+            for (const key of Object.keys(product.sizeStock)) {
+                if (!sizeValues.includes(key)) delete product.sizeStock[key];
             }
         }
-    }
 
-    const variantPrices = resolveVariantPrices(
-        body.variantPrices !== undefined ? body.variantPrices : (product.variantPrices || []),
-        effectiveAttributes,
-        product.price
-    );
+        const variantPrices = resolveVariantPrices(
+            body.variantPrices !== undefined ? body.variantPrices : (product.variantPrices || []),
+            effectiveAttributes,
+            product.price
+        );
 
-    // images, when sent, replaces the whole list (in order); otherwise the current images are kept
-    const finalImages: unknown[] = images !== undefined ? images : (product.image || []);
-    if (finalImages.length === 0) {
-        throw new ApiError(400, "At least one product image is required");
-    }
-    product.image = finalImages;
+        // images, when sent, replaces the whole list (in order); otherwise the current images are kept
+        const finalImages: unknown[] = images !== undefined ? images : (product.image || []);
+        if (finalImages.length === 0) {
+            throw new ApiError(400, "At least one product image is required");
+        }
+        product.image = finalImages as ProductJson['image'];
 
-    product.variantImages = resolveVariantImages(
-        body.variantImages !== undefined ? body.variantImages : (product.variantImages || []),
-        effectiveAttributes,
-        finalImages
-    ) as unknown as typeof product.variantImages;
-    product.variantPrices = variantPrices as unknown as typeof product.variantPrices;
+        product.variantImages = resolveVariantImages(
+            body.variantImages !== undefined ? body.variantImages : (product.variantImages || []),
+            effectiveAttributes,
+            finalImages
+        );
+        product.variantPrices = variantPrices;
 
-    // Variants: replaced when sent; otherwise the stored ones are re-checked against the new attributes and images
-    const sentVariants = body.variants !== undefined ? (parseVariants(body.variants) ?? []) : undefined;
-    let variants: CleanVariant[];
-    if (sentVariants !== undefined) {
-        const resolved = resolveVariants(sentVariants, effectiveAttributes, finalImages, { defaultPrice: price ?? null });
-        await checkSkusAcrossCatalogue(resolved, product._id);
-        assertNoVariantIssues(resolved.issues, sentVariants);
-        variants = resolved.variants;
-    } else {
-        const stored = (product.toObject().variants || []) as unknown[];
-        variants = resolveVariants(stored, effectiveAttributes, finalImages, { strict: false }).variants;
-    }
-    product.variants = variants as unknown as typeof product.variants;
-    if (variants.length > 0 && body.variants === undefined && stockInput !== undefined) {
-        // The total is the sum of the variants' stock, so a bare total would be silently overwritten
-        throw new ApiError(400, "This product's stock is set per variant. Restock its variants instead.");
-    }
-    if (variants.length > 0) {
-        const summary = summarizeVariants(variants, price ?? product.price);
-        product.price = summary.price;
-        product.stock = summary.stock;
-        product.sizeStock = new Map<string, number>();
-        product.variantPrices = [] as unknown as typeof product.variantPrices;
-        product.variantImages = [] as unknown as typeof product.variantImages;
-    }
+        // Variants: replaced when sent; otherwise the stored ones are re-checked against the new attributes and images
+        const sentVariants = body.variants !== undefined ? (parseVariants(body.variants) ?? []) : undefined;
+        let variants: CleanVariant[];
+        if (sentVariants !== undefined) {
+            const resolved = resolveVariants(sentVariants, effectiveAttributes, finalImages, { defaultPrice: price ?? null });
+            await checkSkusAcrossCatalogue(resolved, id, tx);
+            assertNoVariantIssues(resolved.issues, sentVariants);
+            variants = resolved.variants;
+        } else {
+            variants = resolveVariants((product.variants || []) as unknown[], effectiveAttributes, finalImages, { strict: false }).variants;
+        }
+        product.variants = variants as unknown as StoredVariant[];
+        if (variants.length > 0 && body.variants === undefined && stockInput !== undefined) {
+            // The total is the sum of the variants' stock, so a bare total would be silently overwritten
+            throw new ApiError(400, "This product's stock is set per variant. Restock its variants instead.");
+        }
+        if (variants.length > 0) {
+            const summary = summarizeVariants(variants, price ?? product.price);
+            product.price = summary.price;
+            product.stock = summary.stock;
+            product.sizeStock = {};
+            product.variantPrices = [];
+            product.variantImages = [];
+        }
 
-    await product.save();
+        await tx.update(products).set({
+            name: product.name,
+            description: product.description,
+            price: product.price,
+            image: product.image,
+            category: product.category,
+            subCategory: product.subCategory,
+            attributes: product.attributes,
+            variantImages: product.variantImages,
+            variantPrices: product.variantPrices,
+            variants: product.variants,
+            specifications: product.specifications,
+            sizes: product.sizes,
+            stock: product.stock,
+            sizeStock: product.sizeStock,
+            bestseller: product.bestseller,
+            discount: product.discount,
+            ...derivedProductColumns(product.name, product.variants)
+        }).where(eq(products._id, id));
+        await saveProductSearchTerms(tx, id, product.name, product.variants);
+        return findProduct(tx, id);
+    });
+    clearProductListCache();
 
     res.status(200).json(
-        new ApiResponse(200, product, "Product Updated Successfully")
+        new ApiResponse(200, updated, "Product Updated Successfully")
     );
 });
 
-// Function for removing product
+// Function for removing product. Its reviews, cart lines, wishlist entries and order lines are left as they
+// are (as before): orders keep their snapshot, and carts / wishlists skip products that no longer exist.
 const removeProduct = asyncHandler(async(req, res) => {
-    const { id, productId } = req.body;
-    const targetId = id || productId;
+    const { id, productId } = req.body || {};
+    const targetId = productIdOf(id || productId, "Invalid ProductId");
 
-    if (!isValidObjectId(targetId)) {
-        throw new ApiError(400, "Invalid ProductId");
-    }
-
-    const product = await Product.findById(targetId);
-    if (!product) {
+    // product_search_terms rows go with it (ON DELETE CASCADE)
+    const result = await db.delete(products).where(eq(products._id, targetId));
+    if (affectedRows(result) === 0) {
         throw new ApiError(404, "Product Not Found");
     }
-
-    await Product.findByIdAndDelete(targetId);
+    clearProductListCache();
 
     res.status(200).json(
         new ApiResponse(200, {}, "Product Removed Successfully")
@@ -879,14 +961,10 @@ const removeProduct = asyncHandler(async(req, res) => {
 // Function for single product info
 const singleProduct = asyncHandler(async (req, res) => {
 
-    const {productId, id} = req.body;
-    const targetId = productId || id;
+    const {productId, id} = req.body || {};
+    const targetId = productIdOf(productId || id, "Invalid product Id");
 
-    if(!isValidObjectId(targetId)){
-        throw new ApiError(400, "Invalid product Id");
-    }
-
-    const product = await Product.findById(targetId);
+    const product = await findProduct(db, targetId);
 
     if(!product){
         throw new ApiError(404, "Product Not Found");
@@ -901,12 +979,8 @@ const singleProduct = asyncHandler(async (req, res) => {
 
 // Function for updating product discount specifically (Admin only)
 const updateDiscount = asyncHandler(async (req, res) => {
-    const { id, productId, discount } = req.body;
-    const targetId = id || productId;
-
-    if (!isValidObjectId(targetId)) {
-        throw new ApiError(400, "Invalid Product ID");
-    }
+    const { id, productId, discount } = req.body || {};
+    const targetId = productIdOf(id || productId, "Invalid Product ID");
 
     if (discount === undefined || isNaN(Number(discount))) {
         throw new ApiError(400, "Discount value is required");
@@ -914,243 +988,236 @@ const updateDiscount = asyncHandler(async (req, res) => {
 
     const numDiscount = Math.min(100, Math.max(0, Number(discount)));
 
-    const product = await Product.findById(targetId);
-    if (!product) {
+    const result = await db.update(products).set({ discount: numDiscount }).where(eq(products._id, targetId));
+    if (affectedRows(result) === 0) {
         throw new ApiError(404, "Product not found");
     }
-
-    product.discount = numDiscount;
-    await product.save();
+    clearProductListCache();
+    const product = await findProduct(db, targetId);
 
     res.status(200).json(
         new ApiResponse(200, product, `Discount updated to ${numDiscount}% successfully`)
     );
 });
 
-// Legacy admin-panel labels for fulfillment statuses
-interface InsightAddress {
-    firstName?: string;
-    lastName?: string;
-    email?: string | null;
-    phone?: string;
-    city?: string;
-    country?: string;
-}
+/** Rounds half to even, like MongoDB's $round. */
+const roundHalfEven = (n: number): number => {
+    const floor = Math.floor(n);
+    const diff = n - floor;
+    if (diff > 0.5) return floor + 1;
+    if (diff < 0.5) return floor;
+    return floor % 2 === 0 ? floor : floor + 1;
+};
 
-interface InsightFacets {
-    totals?: { unitsOrdered?: number; unitsSold?: number; pendingUnits?: number; revenue?: number; potentialRevenue?: number; orderIds?: unknown[] }[];
-    statuses?: { _id: string; count: number }[];
-    sizes?: { _id: string; units: number }[];
-    providers?: { _id: string; orders: unknown[]; units: number; revenue: number }[];
-    monthly?: { _id: string; units: number; revenue: number; orders: unknown[] }[];
-    recent?: {
-        _id: mongoose.Types.ObjectId;
-        razorpayOrderId?: string;
-        orderNumber?: string;
-        createdAt?: Date;
-        address?: InsightAddress;
-        status?: string;
-        paymentStatus?: string;
-        provider?: string;
-        isPaid?: boolean;
-        quantity: number;
-        subtotal: number;
-        lines: { size?: string | null; quantity?: number }[];
-    }[];
+interface InsightOrder {
+    _id: string;
+    razorpayOrderId: string | null;
+    orderNumber: string | null;
+    createdAt: Date;
+    address: { firstName: string; lastName: string; email: string | null; phone: string; city: string; country: string };
+    status: string;
+    paymentStatus: string;
+    provider: string;
+    isPaid: boolean;
+    quantity: number;
+    subtotal: number;
+    lines: { size: string | null; quantity: number }[];
 }
 
 // Function for Product Dashboard & Insights (Orders, Units, Revenue, Sizes, Reviews, Inventory)
 const getProductInsights = asyncHandler(async (req, res) => {
     const targetId = req.params.productId || req.query.productId || req.body?.productId;
+    const id = productIdOf(targetId, "Invalid Product ID");
 
-    if (typeof targetId !== 'string' || !isValidObjectId(targetId)) {
-        throw new ApiError(400, "Invalid Product ID");
-    }
-
-    const product = await Product.findById(targetId);
+    const product = await findProduct(db, id);
     if (!product) {
         throw new ApiError(404, "Product not found");
     }
 
-    const pid = new mongoose.Types.ObjectId(targetId);
     const twelveMonthsAgo = (() => {
         const d = new Date();
         return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 11, 1));
     })();
 
-    const lineTotal = { $multiply: ['$items.priceAtTimeOfPurchase', '$items.quantity'] };
-    const paidLineTotal = { $cond: ['$isPaid', lineTotal, 0] };
-
-    // One aggregation over the orders that contain this product (uses the items.productId index)
-    const [facets = {}] = await Order.aggregate<InsightFacets>([
-        { $match: { 'items.productId': pid } },
-        {
-            $lookup: {
-                from: Payment.collection.name,
-                let: { oid: '$_id' },
-                pipeline: [
-                    { $match: { $expr: { $eq: ['$orderId', '$$oid'] } } },
-                    { $sort: { createdAt: 1 } },
-                    { $limit: 1 },
-                    { $project: { paymentProvider: 1 } }
-                ],
-                as: 'pay'
-            }
-        },
-        {
-            $addFields: {
-                provider: { $ifNull: [{ $arrayElemAt: ['$pay.paymentProvider', 0] }, 'Razorpay'] },
-                isCancelled: { $eq: ['$fulfillmentStatus', 'Cancelled'] },
-                // Sold = paid for (or delivered COD), and not fully refunded
-                isPaid: {
-                    $or: [
-                        { $eq: ['$paymentStatus', 'Paid'] },
-                        { $and: [{ $eq: ['$fulfillmentStatus', 'Delivered'] }, { $ne: ['$paymentStatus', 'Refunded'] }] }
-                    ]
-                }
-            }
-        },
-        { $unwind: '$items' },
-        { $match: { 'items.productId': pid } },
-        {
-            $facet: {
-                totals: [
-                    {
-                        $group: {
-                            _id: null,
-                            orderIds: { $addToSet: '$_id' },
-                            unitsOrdered: { $sum: { $cond: ['$isCancelled', 0, '$items.quantity'] } },
-                            unitsSold: { $sum: { $cond: ['$isPaid', '$items.quantity', 0] } },
-                            pendingUnits: { $sum: { $cond: [{ $or: ['$isPaid', '$isCancelled'] }, 0, '$items.quantity'] } },
-                            revenue: { $sum: paidLineTotal },
-                            potentialRevenue: { $sum: { $cond: ['$isCancelled', 0, lineTotal] } }
-                        }
-                    }
-                ],
-                statuses: [
-                    { $group: { _id: '$_id', status: { $first: '$fulfillmentStatus' } } },
-                    { $group: { _id: '$status', count: { $sum: 1 } } }
-                ],
-                sizes: [
-                    { $match: { isCancelled: false } },
-                    { $group: { _id: { $ifNull: ['$items.size', 'Standard'] }, units: { $sum: '$items.quantity' } } }
-                ],
-                providers: [
-                    {
-                        $group: {
-                            _id: '$provider',
-                            orders: { $addToSet: '$_id' },
-                            units: { $sum: '$items.quantity' },
-                            revenue: { $sum: paidLineTotal }
-                        }
-                    }
-                ],
-                monthly: [
-                    { $match: { createdAt: { $gte: twelveMonthsAgo }, isCancelled: false } },
-                    {
-                        $group: {
-                            _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
-                            units: { $sum: '$items.quantity' },
-                            revenue: { $sum: paidLineTotal },
-                            orders: { $addToSet: '$_id' }
-                        }
-                    },
-                    { $sort: { _id: 1 } }
-                ],
-                recent: [
-                    {
-                        $group: {
-                            _id: '$_id',
-                            razorpayOrderId: { $first: '$razorpayOrderId' },
-                            orderNumber: { $first: '$orderNumber' },
-                            createdAt: { $first: '$createdAt' },
-                            address: { $first: '$shippingAddress' },
-                            status: { $first: '$fulfillmentStatus' },
-                            paymentStatus: { $first: '$paymentStatus' },
-                            provider: { $first: '$provider' },
-                            isPaid: { $first: '$isPaid' },
-                            quantity: { $sum: '$items.quantity' },
-                            subtotal: { $sum: lineTotal },
-                            lines: { $push: { size: '$items.size', quantity: '$items.quantity' } }
-                        }
-                    },
-                    { $sort: { createdAt: -1 } },
-                    { $limit: 15 }
-                ]
-            }
-        }
+    // Every order line of this product (uses the order_items product index), with its order and the provider of
+    // the order's first payment
+    const firstProvider = sql<string | null>`(SELECT ${payments.paymentProvider} FROM ${payments} WHERE ${payments.orderId} = ${orders._id} ORDER BY ${payments.createdAt} ASC, ${payments._id} ASC LIMIT 1)`;
+    const [lines, ratingRows, latestReviews] = await Promise.all([
+        db.select({
+            orderId: orders._id,
+            razorpayOrderId: orders.razorpayOrderId,
+            orderNumber: orders.orderNumber,
+            createdAt: orders.createdAt,
+            fulfillmentStatus: orders.fulfillmentStatus,
+            paymentStatus: orders.paymentStatus,
+            firstName: orders.shipFirstName,
+            lastName: orders.shipLastName,
+            email: orders.shipEmail,
+            phone: orders.shipPhone,
+            city: orders.shipCity,
+            country: orders.shipCountry,
+            provider: firstProvider,
+            quantity: orderItems.quantity,
+            price: orderItems.priceAtTimeOfPurchase,
+            size: orderItems.size
+        })
+            .from(orderItems)
+            .innerJoin(orders, eq(orders._id, orderItems.orderId))
+            .where(eq(orderItems.productId, id))
+            .orderBy(asc(orderItems.orderId), asc(orderItems.position)),
+        // Reviews: statistics over all reviews, plus the latest 20 for display
+        db.select({ rating: reviews.rating, count: count(), sum: sql<number>`SUM(${reviews.rating})` })
+            .from(reviews)
+            .where(eq(reviews.productId, id))
+            .groupBy(reviews.rating),
+        db.select({
+            _id: reviews._id,
+            userName: reviews.userName,
+            userId: reviews.userId,
+            rating: reviews.rating,
+            title: reviews.title,
+            comment: reviews.comment,
+            verifiedPurchase: reviews.verifiedPurchase,
+            status: reviews.status,
+            createdAt: reviews.createdAt
+        })
+            .from(reviews)
+            .where(eq(reviews.productId, id))
+            .orderBy(desc(reviews.createdAt), desc(reviews._id))
+            .limit(20)
     ]);
 
-    const totals = facets.totals?.[0] || {};
-    const totalUnitsOrdered = totals.unitsOrdered || 0;
+    const totals = { orderIds: new Set<string>(), unitsOrdered: 0, unitsSold: 0, pendingUnits: 0, revenue: 0, potentialRevenue: 0 };
+    const orderStatus = new Map<string, string>();
+    const sizeUnits = new Map<string, number>();
+    const providers = new Map<string, { orders: Set<string>; units: number; revenue: number }>();
+    const monthly = new Map<string, { units: number; revenue: number; orders: Set<string> }>();
+    const byOrder = new Map<string, InsightOrder>();
+
+    for (const line of lines) {
+        const isCancelled = line.fulfillmentStatus === 'Cancelled';
+        // Sold = paid for (or delivered COD), and not fully refunded
+        const isPaid = line.paymentStatus === 'Paid' || (line.fulfillmentStatus === 'Delivered' && line.paymentStatus !== 'Refunded');
+        const provider = line.provider ?? 'Razorpay';
+        const quantity = Number(line.quantity) || 0;
+        const lineTotal = line.price * quantity;
+        const paidLineTotal = isPaid ? lineTotal : 0;
+
+        totals.orderIds.add(line.orderId);
+        if (!isCancelled) totals.unitsOrdered += quantity;
+        if (isPaid) totals.unitsSold += quantity;
+        if (!isPaid && !isCancelled) totals.pendingUnits += quantity;
+        totals.revenue += paidLineTotal;
+        if (!isCancelled) totals.potentialRevenue += lineTotal;
+
+        orderStatus.set(line.orderId, line.fulfillmentStatus);
+
+        if (!isCancelled) {
+            const size = line.size ?? 'Standard';
+            sizeUnits.set(size, (sizeUnits.get(size) ?? 0) + quantity);
+        }
+
+        const prov = providers.get(provider) ?? { orders: new Set<string>(), units: 0, revenue: 0 };
+        prov.orders.add(line.orderId);
+        prov.units += quantity;
+        prov.revenue += paidLineTotal;
+        providers.set(provider, prov);
+
+        if (line.createdAt >= twelveMonthsAgo && !isCancelled) {
+            const month = line.createdAt.toISOString().slice(0, 7);
+            const m = monthly.get(month) ?? { units: 0, revenue: 0, orders: new Set<string>() };
+            m.units += quantity;
+            m.revenue += paidLineTotal;
+            m.orders.add(line.orderId);
+            monthly.set(month, m);
+        }
+
+        let order = byOrder.get(line.orderId);
+        if (!order) {
+            order = {
+                _id: line.orderId,
+                razorpayOrderId: line.razorpayOrderId,
+                orderNumber: line.orderNumber,
+                createdAt: line.createdAt,
+                address: { firstName: line.firstName, lastName: line.lastName, email: line.email, phone: line.phone, city: line.city, country: line.country },
+                status: line.fulfillmentStatus,
+                paymentStatus: line.paymentStatus,
+                provider,
+                isPaid,
+                quantity: 0,
+                subtotal: 0,
+                lines: []
+            };
+            byOrder.set(line.orderId, order);
+        }
+        order.quantity += quantity;
+        order.subtotal += lineTotal;
+        order.lines.push({ size: line.size, quantity });
+    }
+
+    const totalUnitsOrdered = totals.unitsOrdered;
 
     // statusBreakdown: the order stages (Placed … Cancelled); fulfillmentBreakdown: every stored status,
     // including Pending (awaiting payment)
     const fulfillmentBreakdown: Record<string, number> = Object.fromEntries(ORDER_FULFILLMENT_STATUSES.map((s) => [s, 0]));
-    for (const row of facets.statuses || []) {
-        fulfillmentBreakdown[row._id] = (fulfillmentBreakdown[row._id] || 0) + row.count;
+    for (const status of orderStatus.values()) {
+        fulfillmentBreakdown[status] = (fulfillmentBreakdown[status] || 0) + 1;
     }
     const statusBreakdown: Record<string, number> = Object.fromEntries(ORDER_STAGES.map((s) => [s, fulfillmentBreakdown[s] || 0]));
 
-    const sizeBreakdown = Object.fromEntries((facets.sizes || []).map((row) => [row._id, row.units]));
+    const sizeBreakdown = Object.fromEntries(sizeUnits);
 
     const paymentBreakdown: Record<string, { count: number; units: number; revenue: number }> = {
         Razorpay: { count: 0, units: 0, revenue: 0 },
         Stripe: { count: 0, units: 0, revenue: 0 },
         COD: { count: 0, units: 0, revenue: 0 }
     };
-    for (const row of facets.providers || []) {
-        paymentBreakdown[row._id] = { count: row.orders.length, units: row.units, revenue: Math.round(row.revenue * 100) / 100 };
+    for (const [provider, row] of providers) {
+        paymentBreakdown[provider] = { count: row.orders.size, units: row.units, revenue: Math.round(row.revenue * 100) / 100 };
     }
 
-    const monthlySales = (facets.monthly || []).map((row) => ({
-        month: row._id,
-        units: row.units,
-        revenue: Math.round(row.revenue * 100) / 100,
-        orders: row.orders.length
-    }));
+    const monthlySales = [...monthly.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([month, row]) => ({
+            month,
+            units: row.units,
+            revenue: Math.round(row.revenue * 100) / 100,
+            orders: row.orders.size
+        }));
 
-    const recentOrders = (facets.recent || []).map((o) => ({
-        orderId: o._id,
-        razorpayOrderId: o.razorpayOrderId ?? null,
-        orderNumber: o.orderNumber,   // older orders only
-        date: o.createdAt,
-        customer: {
-            name: `${o.address?.firstName || ''} ${o.address?.lastName || ''}`.trim() || 'Valued Customer',
-            email: o.address?.email || '',
-            phone: o.address?.phone || '',
-            city: o.address?.city || '',
-            country: o.address?.country || ''
-        },
-        sizes: o.lines.map((l) => `${l.size || 'Standard'} (x${l.quantity || 1})`).join(', '),
-        quantity: o.quantity,
-        subtotal: Math.round(o.subtotal * 100) / 100,
-        status: o.status,
-        paymentStatus: o.paymentStatus,
-        paymentMethod: o.provider,
-        payment: Boolean(o.isPaid)
-    }));
-
-    // Reviews: statistics over all reviews, plus the latest 20 for display
-    const [ratingRows, latestReviews] = await Promise.all([
-        Review.aggregate<{ _id: number; count: number; sum: number }>([
-            { $match: { productId: pid } },
-            { $group: { _id: { $round: ['$rating', 0] }, count: { $sum: 1 }, sum: { $sum: '$rating' } } }
-        ]),
-        Review.find({ productId: pid })
-            .select('userName userId rating title comment verifiedPurchase status createdAt')
-            .sort({ createdAt: -1, _id: -1 })
-            .limit(20)
-            .lean()
-    ]);
+    const recentOrders = [...byOrder.values()]
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || (a._id < b._id ? 1 : a._id > b._id ? -1 : 0))
+        .slice(0, 15)
+        .map((o) => ({
+            orderId: o._id,
+            razorpayOrderId: o.razorpayOrderId ?? null,
+            orderNumber: o.orderNumber,   // older orders only
+            date: o.createdAt,
+            customer: {
+                name: `${o.address.firstName || ''} ${o.address.lastName || ''}`.trim() || 'Valued Customer',
+                email: o.address.email || '',
+                phone: o.address.phone || '',
+                city: o.address.city || '',
+                country: o.address.country || ''
+            },
+            sizes: o.lines.map((l) => `${l.size || 'Standard'} (x${l.quantity || 1})`).join(', '),
+            quantity: o.quantity,
+            subtotal: Math.round(o.subtotal * 100) / 100,
+            status: o.status,
+            paymentStatus: o.paymentStatus,
+            paymentMethod: o.provider,
+            payment: Boolean(o.isPaid)
+        }));
 
     const reviewBreakdown: Record<number, number> = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
     let totalReviews = 0;
     let ratingSum = 0;
     for (const row of ratingRows) {
-        if (reviewBreakdown[row._id] !== undefined) reviewBreakdown[row._id] += row.count;
-        totalReviews += row.count;
-        ratingSum += row.sum;
+        const star = roundHalfEven(row.rating);
+        const n = Number(row.count);
+        if (reviewBreakdown[star] !== undefined) reviewBreakdown[star] += n;
+        totalReviews += n;
+        ratingSum += Number(row.sum);
     }
     const averageRating = totalReviews > 0 ? Math.round((ratingSum / totalReviews) * 10) / 10 : (product.ratingAverage || 0);
     const breakdownPercentages: Record<number, number> = {};
@@ -1159,13 +1226,8 @@ const getProductInsights = asyncHandler(async (req, res) => {
     }
 
     // Inventory
-    const currentStock = product.stock !== undefined ? product.stock : 50;
-    let sizeStockObj: Record<string, number> = {};
-    if (product.sizeStock instanceof Map) {
-        sizeStockObj = Object.fromEntries(product.sizeStock);
-    } else if (typeof product.sizeStock === 'object' && product.sizeStock !== null) {
-        sizeStockObj = product.sizeStock;
-    }
+    const currentStock = product.stock;
+    const sizeStockObj: Record<string, number> = product.sizeStock && typeof product.sizeStock === 'object' ? product.sizeStock : {};
     const stockStatus = currentStock === 0 ? "Out of Stock" : currentStock <= 10 ? "Low Stock" : "In Stock";
     const totalInventoryHandled = currentStock + totalUnitsOrdered;
     const sellThroughRate = totalInventoryHandled > 0 ? Math.round((totalUnitsOrdered / totalInventoryHandled) * 100) : 0;
@@ -1189,12 +1251,12 @@ const getProductInsights = asyncHandler(async (req, res) => {
             createdAt: product.createdAt
         },
         sales: {
-            totalOrders: totals.orderIds?.length || 0,
+            totalOrders: totals.orderIds.size,
             totalUnitsOrdered,
-            totalUnitsSold: totals.unitsSold || 0,
-            pendingUnits: totals.pendingUnits || 0,
-            totalRevenue: Math.round((totals.revenue || 0) * 100) / 100,
-            potentialRevenue: Math.round((totals.potentialRevenue || 0) * 100) / 100,
+            totalUnitsSold: totals.unitsSold,
+            pendingUnits: totals.pendingUnits,
+            totalRevenue: Math.round(totals.revenue * 100) / 100,
+            potentialRevenue: Math.round(totals.potentialRevenue * 100) / 100,
             statusBreakdown,
             fulfillmentBreakdown,
             sizeBreakdown,

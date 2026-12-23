@@ -1,7 +1,11 @@
 import type { Request, Response } from 'express';
-import type { Types } from 'mongoose';
-import { Payment } from '../models/payment.model.js';
-import { WebhookEvent, type WebhookEventStatus } from '../models/webhookEvent.model.js';
+import { and, eq, lt, or, sql } from 'drizzle-orm';
+import { db } from '../db/pool.js';
+import { affectedRows } from '../db/tx.js';
+import { isDuplicateKey } from '../db/errors.js';
+import { webhookEvents, type WebhookEventSummary } from '../db/schema/commerce.js';
+import type { WebhookEventStatus } from '../domain/webhooks.js';
+import { loadPaymentByRazorpayOrder } from '../repositories/payments.js';
 import { ApiError } from '../utils/ApiError.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
@@ -12,7 +16,7 @@ import { applyRazorpayRefund, fetchRazorpayPayment, recordAttempts, settleRazorp
  * Razorpay webhooks (POST /webhook, /api/v1/order/webhook, /api/v1/payment/webhook).
  *
  * verifyWebhookSignature has already checked the signature on the raw bytes. Every signed event is
- * written to the WebhookEvent audit log (kept permanently) and applied at most once:
+ * written to the webhook_events audit log (kept permanently) and applied at most once:
  *
  *   payment.authorized   checked, captured, order marked paid
  *   payment.captured     checked, order marked paid
@@ -37,43 +41,54 @@ const CLAIM_STALE_MS = 2 * 60 * 1000;
 interface HandlerResult {
     status: Extract<WebhookEventStatus, 'processed' | 'ignored' | 'rejected'>;
     outcome: string;
-    paymentRecordId?: Types.ObjectId | null;
-    orderId?: Types.ObjectId | null;
+    paymentRecordId?: string | null;
+    orderId?: string | null;
 }
 
 interface ParsedEvent {
     eventId: string;
     eventType: string;
-    summary: {
-        razorpayOrderId?: string | null;
-        razorpayPaymentId?: string | null;
-        amountPaise?: number | null;
-        currency?: string | null;
-        gatewayStatus?: string | null;
-    };
+    summary: WebhookEventSummary;
     handler: (() => Promise<HandlerResult>) | null;
 }
 
 type Claim = 'claimed' | 'done' | 'busy';
 
+interface EventKey {
+    provider: string;
+    eventId: string;
+}
+
+const byKey = (key: EventKey) => and(eq(webhookEvents.provider, key.provider), eq(webhookEvents.eventId, key.eventId));
+
 /**
- * Claim an event for processing: a new event is inserted; a failed or abandoned one is taken over
- * (attempts + 1). Anything else was already finished ('done') or is being applied now ('busy').
+ * Claim an event for processing: a new event is inserted (the unique (provider, event_id) key decides who
+ * wins); a failed or abandoned one is taken over (attempts + 1). Anything else was already finished ('done')
+ * or is being applied now ('busy').
  */
-const claimEvent = async (key: { provider: string; eventId: string }, init: Record<string, unknown>): Promise<Claim> => {
+const claimEvent = async (
+    key: EventKey,
+    init: { eventType: string; payloadHash: string | null; summary: WebhookEventSummary }
+): Promise<Claim> => {
     const now = new Date();
     try {
-        await WebhookEvent.create({ ...key, ...init, status: 'processing', attempts: 1, receivedAt: now, claimedAt: now });
+        await db.insert(webhookEvents).values({ ...key, ...init, status: 'processing', attempts: 1, receivedAt: now, claimedAt: now });
         return 'claimed';
     } catch (err) {
-        if ((err as { code?: number })?.code !== 11000) throw err;
+        if (!isDuplicateKey(err, 'uniq_webhook_events_provider_event')) throw err;
     }
-    const retaken = await WebhookEvent.findOneAndUpdate(
-        { ...key, $or: [{ status: 'failed' }, { status: 'processing', claimedAt: { $lt: new Date(now.getTime() - CLAIM_STALE_MS) } }] },
-        { $set: { status: 'processing', claimedAt: now, lastError: null }, $inc: { attempts: 1 } }
-    );
-    if (retaken) return 'claimed';
-    const existing = await WebhookEvent.findOne(key).select('status').lean();
+    const retaken = await db
+        .update(webhookEvents)
+        .set({ status: 'processing', claimedAt: now, lastError: null, attempts: sql`${webhookEvents.attempts} + 1` as unknown as number })
+        .where(and(
+            byKey(key),
+            or(
+                eq(webhookEvents.status, 'failed'),
+                and(eq(webhookEvents.status, 'processing'), lt(webhookEvents.claimedAt, new Date(now.getTime() - CLAIM_STALE_MS)))
+            )
+        ));
+    if (affectedRows(retaken) === 1) return 'claimed';
+    const [existing] = await db.select({ status: webhookEvents.status }).from(webhookEvents).where(byKey(key)).limit(1);
     return !existing || existing.status === 'processing' ? 'busy' : 'done';
 };
 
@@ -95,10 +110,10 @@ const parseRazorpay = (req: Request, body: RazorpayWebhookBody, payloadHash: str
     const eventType = typeof body.event === 'string' ? body.event : '';
     // Razorpay sends a unique id per event (the same on every retry); else fall back to the body's hash
     const headerId = req.headers['x-razorpay-event-id'];
-    const eventId = typeof headerId === 'string' && headerId ? headerId : `sha256:${payloadHash}`;
+    const eventId = (typeof headerId === 'string' && headerId ? headerId : `sha256:${payloadHash}`).slice(0, 128);
     const entity = body.payload?.payment?.entity;
     const razorpayOrderId = entity?.order_id || body.payload?.order?.entity?.id || null;
-    const summary = {
+    const summary: WebhookEventSummary = {
         razorpayOrderId,
         razorpayPaymentId: entity?.id ?? null,
         amountPaise: entity?.amount !== undefined ? Number(entity.amount) : null,
@@ -107,7 +122,7 @@ const parseRazorpay = (req: Request, body: RazorpayWebhookBody, payloadHash: str
     };
 
     const findRecord = () => razorpayOrderId
-        ? Payment.findOne({ razorpayOrderId: razorpayOrderId })
+        ? loadPaymentByRazorpayOrder(db, razorpayOrderId)
         : Promise.resolve(null);
 
     if (eventType === 'payment.authorized' || eventType === 'payment.captured' || eventType === 'order.paid') {
@@ -160,7 +175,7 @@ const parseRazorpay = (req: Request, body: RazorpayWebhookBody, payloadHash: str
                 if (typeof razorpayPaymentId !== 'string' || !razorpayPaymentId) return { status: 'ignored', outcome: 'no_payment_id' };
                 // Razorpay's current view of the payment: the refunded total, whatever order events arrive in
                 const payment = await fetchRazorpayPayment(razorpayPaymentId);
-                const record = payment?.order_id ? await Payment.findOne({ razorpayOrderId: payment.order_id }) : null;
+                const record = payment?.order_id ? await loadPaymentByRazorpayOrder(db, payment.order_id) : null;
                 if (!record) return { status: 'ignored', outcome: 'no_matching_payment' };
                 const ids = { paymentRecordId: record._id, orderId: record.orderId };
                 const result = await applyRazorpayRefund(record, payment);
@@ -189,7 +204,7 @@ export const paymentWebhook = asyncHandler(async (req: Request, res: Response) =
     const key = { provider: hook.provider, eventId: parsed.eventId };
     const ctx = { provider: hook.provider, eventId: parsed.eventId, eventType: parsed.eventType, ...parsed.summary };
 
-    const claim = await claimEvent(key, { eventType: parsed.eventType, payloadHash: hook.payloadHash, summary: parsed.summary });
+    const claim = await claimEvent(key, { eventType: parsed.eventType.slice(0, 100), payloadHash: hook.payloadHash, summary: parsed.summary });
     if (claim === 'done') {
         log.info('webhook.duplicate', ctx);
         return res.status(200).json(new ApiResponse(200, { received: true, duplicate: true }, 'Webhook event already processed'));
@@ -203,22 +218,25 @@ export const paymentWebhook = asyncHandler(async (req: Request, res: Response) =
     try {
         result = parsed.handler ? await parsed.handler() : { status: 'ignored', outcome: 'unhandled_event_type' };
     } catch (err) {
-        await WebhookEvent.updateOne(key, {
-            $set: { status: 'failed', lastError: err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500) }
-        }).catch((updateErr: unknown) => log.error('webhook.audit_update_failed', { ...ctx, err: updateErr }));
+        await db
+            .update(webhookEvents)
+            .set({ status: 'failed', lastError: err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500) })
+            .where(byKey(key))
+            .catch((updateErr: unknown) => log.error('webhook.audit_update_failed', { ...ctx, err: updateErr }));
         log.error('webhook.failed', { ...ctx, err });
         throw err;
     }
 
-    await WebhookEvent.updateOne(key, {
-        $set: {
+    await db
+        .update(webhookEvents)
+        .set({
             status: result.status,
-            outcome: result.outcome,
+            outcome: result.outcome.slice(0, 100),
             paymentRecordId: result.paymentRecordId ?? null,
             orderId: result.orderId ?? null,
             processedAt: new Date()
-        }
-    });
+        })
+        .where(byKey(key));
     const level = result.status === 'rejected' ? 'error' : result.status === 'ignored' ? 'debug' : 'info';
     log[level]('webhook.handled', { ...ctx, status: result.status, outcome: result.outcome, paymentRecordId: result.paymentRecordId, orderId: result.orderId });
 

@@ -1,6 +1,8 @@
 import type { ErrorRequestHandler } from 'express'
+import { duplicateKeyName, isDbUnavailable } from '../db/errors.js'
+import { UNIQUE_KEY_FIELDS } from '../db/schema/index.js'
 
-// The error shapes this handler recognises (ApiError, Mongo, Mongoose, Multer, JWT)
+// The error shapes this handler recognises (ApiError, MySQL, Multer, JWT)
 interface HandledError {
     statusCode?: number;
     message?: string;
@@ -16,23 +18,19 @@ export const errorMiddleware: ErrorRequestHandler = (error, req, res, next) => {
     let statusCode = err.statusCode || 500;
     let message = err.message || "Something went wrong";
 
-    // MongoDB Duplicate Key Error (E11000)
-    if (err.code === 11000) {
+    const mysqlDuplicateKey = duplicateKeyName(error);
+
+    // MySQL duplicate entry (1062): name the field like the MongoDB E11000 message did
+    if (mysqlDuplicateKey !== null) {
         statusCode = 409;
-        const field = Object.keys(err.keyValue || {})[0] || "Field";
+        const field = UNIQUE_KEY_FIELDS[mysqlDuplicateKey] || "Field";
         message = `${field.charAt(0).toUpperCase() + field.slice(1)} already exists`;
     }
 
-    // Mongoose Validation Error
-    else if (err.name === 'ValidationError') {
-        statusCode = 400;
-        message = Object.values((err.errors || {}) as Record<string, { message: string }>).map(val => val.message).join(', ');
-    }
-
-    // Invalid MongoDB ObjectId (CastError)
-    else if (err.name === 'CastError') {
-        statusCode = 400;
-        message = `Resource not found. Invalid: ${err.path}`;
+    // MySQL unreachable or refusing connections
+    else if (isDbUnavailable(error)) {
+        statusCode = 503;
+        message = "Database connection unavailable. Please try again shortly.";
     }
 
     // JWT Errors
@@ -53,12 +51,6 @@ export const errorMiddleware: ErrorRequestHandler = (error, req, res, next) => {
             LIMIT_UNEXPECTED_FILE: "Unexpected file field; send images in the \"images\" field",
         };
         message = limits[String(err.code)] || message;
-    }
-
-    // Mongoose Buffering / Disconnected Timeout
-    else if (err.name === 'MongooseError' && err.message?.includes('buffering timed out')) {
-        statusCode = 503;
-        message = "Database connection unavailable. Please verify MONGODB_URI in backend/.env";
     }
 
     // Unexpected errors: log the detail server-side, never leak internals to clients in production

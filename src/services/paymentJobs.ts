@@ -1,5 +1,7 @@
-import type { Types } from 'mongoose';
-import { Payment, type PaymentDocument } from '../models/payment.model.js';
+import { and, asc, desc, eq, gte, inArray, isNull, like, lte, or } from 'drizzle-orm';
+import { db } from '../db/pool.js';
+import { payments } from '../db/schema/commerce.js';
+import { paymentColumns, type PaymentRecord } from '../repositories/payments.js';
 import { isRazorpayConfigured } from '../utils/gateways.js';
 import { logger } from '../utils/logger.js';
 import { withJobLock, type LockedRun } from './jobLock.js';
@@ -26,16 +28,18 @@ const RECONCILE_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 const RECONCILE_RECHECK_MS = 5 * 60 * 1000;
 
 const isGatewayOrderId = (id: unknown): id is string => typeof id === 'string' && id.startsWith('order_');
+// razorpay_order_id starts with "order_" (case-sensitive column; _ escaped)
+const GATEWAY_ORDER_ID = like(payments.razorpayOrderId, 'order\\_%');
 
 /**
  * Ask Razorpay for every payment made on this record's Razorpay order, store them in the attempt
  * history, and settle the first that is captured or authorized. Returns the outcome, or null if
  * nothing was paid.
  */
-export const reconcileRazorpayRecord = async (record: PaymentDocument): Promise<SettleOutcome | null> => {
+export const reconcileRazorpayRecord = async (record: PaymentRecord): Promise<SettleOutcome | null> => {
     if (!isGatewayOrderId(record.razorpayOrderId)) return null;
     const attempts = await fetchRazorpayOrderPayments(record.razorpayOrderId);
-    await Payment.updateOne({ _id: record._id }, { $set: { lastReconciledAt: new Date() } });
+    await db.update(payments).set({ lastReconciledAt: new Date() }).where(eq(payments._id, record._id));
     // Failed attempts are recorded too, even when nothing gets settled
     await recordAttempts(record._id, attempts.filter((p) => p.order_id === record.razorpayOrderId));
 
@@ -58,13 +62,20 @@ export const reconcileRazorpayPayments = async (
 ) => {
     if (!isRazorpayConfigured()) return { checked: 0, settled: 0, errors: 0, skipped: 'razorpay not configured' };
     const now = Date.now();
-    const records = await Payment.find({
-        // Failed covers orders cancelled after their window, which can still be paid late
-        status: { $in: ['Initiated', 'Failed'] },
-        razorpayOrderId: /^order_/,
-        createdAt: { $lte: new Date(now - RECONCILE_MIN_AGE_MS), $gte: new Date(now - RECONCILE_MAX_AGE_MS) },
-        $or: [{ lastReconciledAt: null }, { lastReconciledAt: { $lte: new Date(now - RECONCILE_RECHECK_MS) } }]
-    }).sort({ lastReconciledAt: 1, createdAt: 1, _id: 1 }).limit(limit);
+    const records = await db
+        .select(paymentColumns)
+        .from(payments)
+        .where(and(
+            // Failed covers orders cancelled after their window, which can still be paid late
+            inArray(payments.status, ['Initiated', 'Failed']),
+            GATEWAY_ORDER_ID,
+            lte(payments.createdAt, new Date(now - RECONCILE_MIN_AGE_MS)),
+            gte(payments.createdAt, new Date(now - RECONCILE_MAX_AGE_MS)),
+            or(isNull(payments.lastReconciledAt), lte(payments.lastReconciledAt, new Date(now - RECONCILE_RECHECK_MS)))
+        ))
+        // Never-checked records (NULL) first, as in MongoDB
+        .orderBy(asc(payments.lastReconciledAt), asc(payments.createdAt), asc(payments._id))
+        .limit(limit);
 
     let checked = 0;
     let settled = 0;
@@ -87,8 +98,13 @@ export const reconcileRazorpayPayments = async (
 };
 
 /** Before cancelling an expired order: true if Razorpay says it has been paid (it is then settled). */
-const paidAtGateway = async (orderId: Types.ObjectId): Promise<boolean> => {
-    const record = await Payment.findOne({ orderId }).sort({ createdAt: -1, _id: -1 });
+const paidAtGateway = async (orderId: string): Promise<boolean> => {
+    const [record] = await db
+        .select(paymentColumns)
+        .from(payments)
+        .where(eq(payments.orderId, orderId))
+        .orderBy(desc(payments.createdAt), desc(payments._id))
+        .limit(1);
     if (!record || !isRazorpayConfigured() || !isGatewayOrderId(record.razorpayOrderId)) return false;
     const outcome = await reconcileRazorpayRecord(record);
     return outcome?.kind === 'succeeded' || outcome?.kind === 'duplicate_payment';
@@ -100,8 +116,12 @@ const paidAtGateway = async (orderId: Types.ObjectId): Promise<boolean> => {
  * that couldn't be settled, e.g. an amount mismatch): the order and its payment records must then be kept.
  * Throws when there are gateway orders but Razorpay can't be asked, so the caller refuses to delete.
  */
-export const isOrderPaidAtGateway = async (orderId: Types.ObjectId): Promise<boolean> => {
-    const records = await Payment.find({ orderId, razorpayOrderId: /^order_/ });
+export const isOrderPaidAtGateway = async (orderId: string): Promise<boolean> => {
+    const records = await db
+        .select(paymentColumns)
+        .from(payments)
+        .where(and(eq(payments.orderId, orderId), GATEWAY_ORDER_ID))
+        .orderBy(asc(payments.createdAt), asc(payments._id));
     if (records.length === 0) return false;
     if (!isRazorpayConfigured()) throw new Error('Razorpay is not configured, so this order\'s payments cannot be checked');
     for (const record of records) {

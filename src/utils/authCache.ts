@@ -1,5 +1,7 @@
-import mongoose, { type Types } from 'mongoose';
-import { User } from '../models/user.model.js';
+import { eq } from 'drizzle-orm';
+import { db } from '../db/pool.js';
+import { asId } from '../db/ids.js';
+import { users } from '../db/schema/users.js';
 import type { AuthUser, UserRole } from '../types/auth.js';
 
 /**
@@ -11,20 +13,24 @@ const TTL_MS = Number(process.env.AUTH_CACHE_TTL_MS ?? 15000);
 const MAX_ENTRIES = 5000;
 const cache = new Map<string, { user: AuthUser | null; expires: number }>();
 
-export const loadAuthUser = async (userId: string | Types.ObjectId): Promise<AuthUser | null> => {
-    const key = String(userId);
-    if (!mongoose.isValidObjectId(key)) return null;
+export const loadAuthUser = async (userId: unknown): Promise<AuthUser | null> => {
+    const key = asId(typeof userId === 'string' ? userId : String(userId ?? ''));
+    if (!key) return null;
     const hit = cache.get(key);
     if (hit && hit.expires > Date.now()) return hit.user;
 
-    const doc = await User.findById(key).select('name email role tokenVersion').lean();
-    const user: AuthUser | null = doc
+    const [row] = await db
+        .select({ id: users._id, name: users.name, email: users.email, role: users.role, tokenVersion: users.tokenVersion })
+        .from(users)
+        .where(eq(users._id, key))
+        .limit(1);
+    const user: AuthUser | null = row
         ? {
-            id: doc._id.toString(),
-            name: doc.name,
-            email: doc.email ?? undefined,
-            role: (doc.role || 'user') as UserRole,
-            tokenVersion: doc.tokenVersion || 0
+            id: row.id,
+            name: row.name,
+            email: row.email ?? undefined,
+            role: (row.role || 'user') as UserRole,
+            tokenVersion: row.tokenVersion || 0
         }
         : null;
 
@@ -38,6 +44,6 @@ export const loadAuthUser = async (userId: string | Types.ObjectId): Promise<Aut
     return user;
 };
 
-export const invalidateAuthUser = (userId: string | Types.ObjectId | null | undefined): void => {
-    if (userId) cache.delete(String(userId));
+export const invalidateAuthUser = (userId: unknown): void => {
+    if (userId) cache.delete(String(userId).toLowerCase());
 };

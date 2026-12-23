@@ -13,11 +13,9 @@
 import 'dotenv/config';
 import fs from 'fs/promises';
 import path from 'path';
-import mongoose from 'mongoose';
-import { connectDB } from '../db/MongoDB.js';
-import { Product } from '../models/product.model.js';
-import { productsToCsv, type ExportableProduct } from '../utils/productCsv.js';
-import { importProductsCsv, formatImportError } from '../services/productImport.js';
+import { closeDb } from '../db/pool.js';
+import { productsToCsv } from '../utils/productCsv.js';
+import { importProductsCsv, formatImportError, loadExportableProducts } from '../services/productImport.js';
 
 const arg = (name: string): string | undefined => {
     const hit = process.argv.find((a) => a.startsWith(`--${name}=`));
@@ -27,10 +25,7 @@ const has = (name: string): boolean => process.argv.includes(`--${name}`);
 
 const exportCsv = async () => {
     const categories = (arg('category') ?? '').split(',').map((c) => c.trim()).filter(Boolean);
-    const products = await Product.find(categories.length ? { category: { $in: categories } } : {})
-        .sort({ category: 1, name: 1, _id: 1 })
-        .collation({ locale: 'en', strength: 2 })
-        .lean<ExportableProduct[]>();
+    const products = await loadExportableProducts(categories);
     const { csv, exported, skipped } = productsToCsv(products);
     const out = path.resolve(arg('out') ?? `exports/products-${new Date().toISOString().slice(0, 10)}.csv`);
     await fs.mkdir(path.dirname(out), { recursive: true });
@@ -65,7 +60,7 @@ const importCsv = async () => {
 const main = async () => {
     const command = process.argv[2];
     if (command !== 'export' && command !== 'import') throw new Error('Usage: productsCsv.ts export|import [options]');
-    await connectDB();
+    // The MySQL pool is created from DATABASE_URL on the first query
     await (command === 'export' ? exportCsv() : importCsv());
 };
 
@@ -74,4 +69,4 @@ main()
         console.error(err instanceof Error ? err.message : err);
         process.exitCode = 1;
     })
-    .finally(() => mongoose.disconnect());
+    .finally(() => closeDb());

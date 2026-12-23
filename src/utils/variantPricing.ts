@@ -26,7 +26,7 @@ export interface VariantImageLink {
     image: string;
 }
 
-/** One purchasable combination with its own price, stock and photos (see models/product.model.ts). */
+/** One purchasable combination with its own price, stock and photos (see src/db/schema/products.ts). */
 export interface ProductVariant {
     options?: ListLike<{ name: string; value: string }>;
     /** Option values in attribute order joined with VARIANT_SEPARATOR. */
@@ -201,7 +201,7 @@ export interface StockProduct extends PricingProduct {
 
 /**
  * Units available for this option: the variant's stock, else per-size stock when tracked, else total stock.
- * Shared by the cart (what may be added) and the shopping assistant (what it calls in stock).
+ * Used by the cart to decide what may be added.
  */
 export const getAvailableStock = (product: StockProduct, label: unknown): number => {
     const total = product.stock !== undefined && product.stock !== null ? product.stock : 50;
@@ -209,7 +209,7 @@ export const getAvailableStock = (product: StockProduct, label: unknown): number
     if (perVariant !== undefined) return Math.min(total, perVariant);
     const sizeValue = getVariantSizeValue(product, label);
     if (!sizeValue || !product.sizeStock) return total;
-    // Hydrated documents hold a Map; plain objects (e.g. lean results) hold a record
+    // Rows hold a record; a Map is accepted too
     const sizeStock = product.sizeStock;
     const perSize = sizeStock instanceof Map ? sizeStock.get(sizeValue) : sizeStock[sizeValue];
     return perSize !== undefined ? Math.min(total, perSize) : total;

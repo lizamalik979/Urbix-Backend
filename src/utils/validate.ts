@@ -1,4 +1,4 @@
-import mongoose from 'mongoose';
+import { isValidId } from '../db/ids.js';
 import validator from 'validator';
 import type { NextFunction, Request, Response } from 'express';
 import { ApiError } from './ApiError.js';
@@ -105,9 +105,10 @@ export const v = {
     }, opts),
 
     objectId: (opts: BaseOpts = {}): Rule => withRequired((val, field) => {
-        if (typeof val !== 'string' && !(val instanceof mongoose.Types.ObjectId)) return fail(`${field} must be a valid ID`);
-        if (!mongoose.isValidObjectId(val)) return fail(`${field} must be a valid ID`);
-        return ok(String(val));
+        // 24 hex characters (MongoDB-style IDs are kept in MySQL); returned lowercase, as stored
+        const text = typeof val === 'string' ? val : val && typeof val === 'object' ? String(val) : '';
+        if (!isValidId(text)) return fail(`${field} must be a valid ID`);
+        return ok(text.toLowerCase());
     }, opts),
 
     /** Arrays (JSON strings from multipart forms are parsed). */

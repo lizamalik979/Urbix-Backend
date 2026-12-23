@@ -1,7 +1,10 @@
-import mongoose, { type ClientSession, type Types } from 'mongoose';
-import { Order, type OrderDocument } from '../models/order.model.js';
-import { Payment, type PaymentDocument } from '../models/payment.model.js';
-import { User } from '../models/user.model.js';
+import { and, eq, inArray, isNotNull, isNull, lt, lte, notInArray, or, type SQL } from 'drizzle-orm';
+import { db } from '../db/pool.js';
+import { withTransaction, affectedRows, type Executor } from '../db/tx.js';
+import { cartItems, orders, payments } from '../db/schema/commerce.js';
+import { isValidId as isId } from '../db/ids.js';
+import { loadOrder, type OrderRecord } from '../repositories/orders.js';
+import { loadPayment, type PaymentRecord } from '../repositories/payments.js';
 import { ApiError } from '../utils/ApiError.js';
 import { releaseOrderStock, reReserveOrderStock } from '../utils/inventory.js';
 import { fromPaise } from '../utils/money.js';
@@ -23,35 +26,56 @@ import { logger } from '../utils/logger.js';
  * order, so attempts are only recorded (recordAttempts in services/razorpay.ts).
  */
 
-type Id = string | Types.ObjectId;
 const log = logger.child({ component: 'payments' });
 
 export interface LifecycleResult {
-    payment: PaymentDocument | null;
-    order: OrderDocument | null;
+    payment: PaymentRecord | null;
+    order: OrderRecord | null;
 }
 
 export interface PaymentTransitionResult extends LifecycleResult {
     changed: boolean;
 }
 
+/** The order fields clearing the cart needs. */
+export interface CartOrder {
+    userId: string;
+    keepCart?: boolean | null;
+    items?: Array<{ productId?: string | null; size?: string | null }> | null;
+}
+
+/** The cart lines (productId + variant label) an order's payment removes; none for a "Buy now" order. */
+export const cartLinesToRemove = (order: CartOrder): Array<{ productId: string; label: string }> => {
+    if (order.keepCart) return [];
+    const lines = new Map<string, { productId: string; label: string }>();
+    for (const item of order.items || []) {
+        const productId = item.productId ? String(item.productId) : '';
+        const label = item.size;
+        if (!productId || typeof label !== 'string' || !label || label.includes('.') || label.startsWith('$')) continue;
+        lines.set(`${productId}\u0000${label}`, { productId, label });
+    }
+    return [...lines.values()];
+};
+
 /**
  * Remove the ordered lines from the buyer's cart (leaves anything added after checkout). Orders placed with
  * "Buy now" (`keepCart`) didn't come from the cart, so it is left alone.
  */
-type CartOrder = Pick<OrderDocument, 'items' | 'userId'> & { keepCart?: boolean | null };
+export const removeOrderedItemsFromCart = async (order: CartOrder, exec: Executor = db): Promise<void> => {
+    const lines = cartLinesToRemove(order);
+    if (lines.length === 0) return;
+    await exec
+        .delete(cartItems)
+        .where(and(
+            eq(cartItems.userId, order.userId),
+            or(...lines.map((l) => and(eq(cartItems.productId, l.productId), eq(cartItems.label, l.label))))
+        ));
+};
 
-export const removeOrderedItemsFromCart = async (order: CartOrder, session: ClientSession | null = null): Promise<void> => {
-    if (order.keepCart) return;
-    const unset: Record<string, ''> = {};
-    for (const item of order.items || []) {
-        const pid = item.productId?.toString();
-        const label = item.size;
-        if (!pid || typeof label !== 'string' || !label || label.includes('.') || label.startsWith('$')) continue;
-        unset[`cartData.${pid}.${label}`] = '';
-    }
-    if (Object.keys(unset).length === 0) return;
-    await User.updateOne({ _id: order.userId }, { $unset: unset }, session ? { session } : {});
+/** UPDATE orders … WHERE id AND conditions; true when the order matched. */
+const updateOrderIf = async (orderId: string, conditions: SQL[], set: Partial<typeof orders.$inferInsert>): Promise<boolean> => {
+    const result = await db.update(orders).set(set).where(and(eq(orders._id, orderId), ...conditions));
+    return affectedRows(result) === 1;
 };
 
 /**
@@ -59,45 +83,39 @@ export const removeOrderedItemsFromCart = async (order: CartOrder, session: Clie
  * so it can't overwrite a concurrent cancellation (or vice versa), and it is idempotent: calling it
  * again for an order that is already paid changes nothing. Returns the order as it ends up.
  */
-const applyPaymentToOrder = async (orderId: Id): Promise<OrderDocument | null> => {
-    const after = { returnDocument: 'after' as const };
-
+const applyPaymentToOrder = async (orderId: string): Promise<OrderRecord | null> => {
     // 1. Normal case: awaiting payment → Paid + Placed
-    let order = await Order.findOneAndUpdate(
-        { _id: orderId, fulfillmentStatus: 'Pending', paymentStatus: 'Unpaid' },
-        { $set: { paymentStatus: 'Paid', fulfillmentStatus: 'Placed', reservationExpiresAt: null } },
-        after
-    );
-    if (order) return order;
+    if (await updateOrderIf(
+        orderId,
+        [eq(orders.fulfillmentStatus, 'Pending'), eq(orders.paymentStatus, 'Unpaid')],
+        { paymentStatus: 'Paid', fulfillmentStatus: 'Placed', reservationExpiresAt: null }
+    )) return loadOrder(db, orderId);
 
     // 2. Already moved on (an older cash-on-delivery order) but not marked paid yet
-    order = await Order.findOneAndUpdate(
-        { _id: orderId, fulfillmentStatus: { $nin: ['Pending', 'Cancelled'] }, paymentStatus: 'Unpaid' },
-        { $set: { paymentStatus: 'Paid', reservationExpiresAt: null } },
-        after
-    );
-    if (order) return order;
+    if (await updateOrderIf(
+        orderId,
+        [notInArray(orders.fulfillmentStatus, ['Pending', 'Cancelled']), eq(orders.paymentStatus, 'Unpaid')],
+        { paymentStatus: 'Paid', reservationExpiresAt: null }
+    )) return loadOrder(db, orderId);
 
     // 3. Cancelled before the money arrived. Claim the order by marking it paid (only one caller wins).
-    const claimed = await Order.findOneAndUpdate(
-        { _id: orderId, fulfillmentStatus: 'Cancelled', paymentStatus: 'Unpaid' },
-        { $set: { paymentStatus: 'Paid', reservationExpiresAt: null } },
-        after
+    const claimed = await updateOrderIf(
+        orderId,
+        [eq(orders.fulfillmentStatus, 'Cancelled'), eq(orders.paymentStatus, 'Unpaid')],
+        { paymentStatus: 'Paid', reservationExpiresAt: null }
     );
-    if (!claimed) {
-        // Already paid / refunded, or the order is gone: nothing to do
-        return Order.findById(orderId);
-    }
+    // Already paid / refunded, or the order is gone: nothing to do
+    if (!claimed) return loadOrder(db, orderId);
+    const claimedOrder = await loadOrder(db, orderId);
 
-    const flagForRefund = (why: string) => Order.findOneAndUpdate(
-        { _id: orderId, fulfillmentStatus: 'Cancelled' },
-        { $set: { requiresRefund: true, cancellationReason: why } },
-        after
-    );
+    const flagForRefund = async (why: string) =>
+        (await updateOrderIf(orderId, [eq(orders.fulfillmentStatus, 'Cancelled')], { requiresRefund: true, cancellationReason: why }))
+            ? loadOrder(db, orderId)
+            : null;
 
-    if (claimed.cancelledBy === 'admin') {
+    if (claimedOrder?.cancelledBy === 'admin') {
         // An admin cancelled it on purpose: don't revive it, give the money back instead
-        log.error('order.paid_after_admin_cancel', { orderId, razorpayOrderId: claimed.razorpayOrderId, action: 'refund from the Razorpay dashboard' });
+        log.error('order.paid_after_admin_cancel', { orderId, razorpayOrderId: claimedOrder.razorpayOrderId, action: 'refund from the Razorpay dashboard' });
         const flagged = await flagForRefund('Paid after the order was cancelled by the store — refund it from the gateway dashboard');
         // The cancel's own release skips paid orders, so if the claim got in first the stock is still
         // held: give it back here (a no-op when it was already released)
@@ -108,14 +126,14 @@ const applyPaymentToOrder = async (orderId: Id): Promise<OrderDocument | null> =
 
     const restocked = await reReserveOrderStock(orderId);
     if (restocked) {
-        const revived = await Order.findOneAndUpdate(
-            { _id: orderId, fulfillmentStatus: 'Cancelled' },
-            { $set: { fulfillmentStatus: 'Placed', cancelledAt: null, cancellationReason: null, cancelledBy: null } },
-            after
+        await updateOrderIf(
+            orderId,
+            [eq(orders.fulfillmentStatus, 'Cancelled')],
+            { fulfillmentStatus: 'Placed', cancelledAt: null, cancellationReason: null, cancelledBy: null }
         );
-        return revived || Order.findById(orderId);
+        return loadOrder(db, orderId);
     }
-    log.error('order.paid_after_cancel_out_of_stock', { orderId, razorpayOrderId: claimed.razorpayOrderId, action: 'refund from the Razorpay dashboard' });
+    log.error('order.paid_after_cancel_out_of_stock', { orderId, razorpayOrderId: claimedOrder?.razorpayOrderId, action: 'refund from the Razorpay dashboard' });
     return flagForRefund('Payment received after the order was cancelled and the items are no longer in stock — refund it from the gateway dashboard');
 };
 
@@ -124,24 +142,24 @@ const applyPaymentToOrder = async (orderId: Id): Promise<OrderDocument | null> =
  * marked the payment but failed before updating the order, a retry finishes the order update.
  */
 export const markPaymentSucceeded = async (
-    paymentId: Id,
+    paymentId: string,
     { razorpayPaymentId = null, method = null }: { razorpayPaymentId?: string | null; method?: string | null } = {}
-): Promise<{ payment: PaymentDocument; order: OrderDocument; changed: boolean }> => {
-    const set: Record<string, unknown> = { status: 'Success', errorMessage: null };
+): Promise<{ payment: PaymentRecord; order: OrderRecord; changed: boolean }> => {
+    const set: Partial<typeof payments.$inferInsert> = { status: 'Success', errorMessage: null };
     if (razorpayPaymentId) set.razorpayPaymentId = razorpayPaymentId;
-    if (method) set.paymentMethod = method;
+    if (method) set.paymentMethod = method.slice(0, 50);
 
-    const transitioned = await Payment.findOneAndUpdate(
-        { _id: paymentId, status: { $in: ['Initiated', 'Failed'] } },
-        { $set: set },
-        { returnDocument: 'after' }
-    );
-    const payment = transitioned || await Payment.findById(paymentId);
+    const result = await db
+        .update(payments)
+        .set(set)
+        .where(and(eq(payments._id, paymentId), inArray(payments.status, ['Initiated', 'Failed'])));
+    const transitioned = affectedRows(result) === 1;
+    const payment = await loadPayment(db, paymentId);
     if (!payment) throw new ApiError(404, 'Payment record not found');
 
     // A refunded record must not re-open its order
     if (payment.status !== 'Success') {
-        const order = await Order.findById(payment.orderId);
+        const order = await loadOrder(db, payment.orderId);
         if (!order) throw new ApiError(404, 'Order linked to this payment was not found');
         return { payment, order, changed: false };
     }
@@ -154,7 +172,7 @@ export const markPaymentSucceeded = async (
             log.warn('cart.clear_failed', { orderId: order._id, err }));
     }
 
-    return { payment, order, changed: Boolean(transitioned) };
+    return { payment, order, changed: transitioned };
 };
 
 /**
@@ -165,63 +183,77 @@ export const markPaymentSucceeded = async (
  * Stock and fulfillment are not touched: an unshipped order can then be cancelled by an admin.
  */
 export const markPaymentRefunded = async (
-    paymentId: Id,
+    paymentId: string,
     { refundedPaise, full }: { refundedPaise: number; full: boolean }
-): Promise<{ payment: PaymentDocument; order: OrderDocument | null; changed: boolean }> => {
-    const raised = await Payment.updateOne(
-        { _id: paymentId, status: { $in: ['Success', 'Refunded'] }, refundedPaise: { $not: { $gte: refundedPaise } } },
-        { $set: { refundedPaise, amountRefunded: fromPaise(refundedPaise), lastRefundedAt: new Date() } }
-    );
-    let changed = raised.modifiedCount === 1;
+): Promise<{ payment: PaymentRecord; order: OrderRecord | null; changed: boolean }> => {
+    const raised = await db
+        .update(payments)
+        .set({ refundedPaise, amountRefunded: fromPaise(refundedPaise), lastRefundedAt: new Date() })
+        .where(and(
+            eq(payments._id, paymentId),
+            inArray(payments.status, ['Success', 'Refunded']),
+            // { refundedPaise: { $not: { $gte: x } } }: unset, or below x
+            or(isNull(payments.refundedPaise), lt(payments.refundedPaise, refundedPaise))
+        ));
+    let changed = affectedRows(raised) === 1;
 
     if (full) {
-        const refunded = await Payment.updateOne({ _id: paymentId, status: 'Success' }, { $set: { status: 'Refunded' } });
-        changed = changed || refunded.modifiedCount === 1;
+        const refunded = await db
+            .update(payments)
+            .set({ status: 'Refunded' })
+            .where(and(eq(payments._id, paymentId), eq(payments.status, 'Success')));
+        changed = changed || affectedRows(refunded) === 1;
     }
 
-    const payment = await Payment.findById(paymentId);
+    const payment = await loadPayment(db, paymentId);
     if (!payment) throw new ApiError(404, 'Payment record not found');
 
-    let order: OrderDocument | null = null;
+    let order: OrderRecord | null = null;
     if (payment.status === 'Refunded') {
-        order = await Order.findOneAndUpdate(
-            { _id: payment.orderId, paymentStatus: 'Paid' },
-            { $set: { paymentStatus: 'Refunded', requiresRefund: false } },
-            { returnDocument: 'after' }
+        const marked = await updateOrderIf(
+            payment.orderId,
+            [eq(orders.paymentStatus, 'Paid')],
+            { paymentStatus: 'Refunded', requiresRefund: false }
         );
-        changed = changed || Boolean(order);
+        if (marked) {
+            order = await loadOrder(db, payment.orderId);
+            changed = true;
+        }
     }
-    order ??= await Order.findById(payment.orderId);
+    order ??= await loadOrder(db, payment.orderId);
     return { payment, order, changed };
 };
 
 /**
- * Cancel an order that hasn't been paid and give its stock back (once).
+ * Cancel an order that hasn't been paid and give its stock back (once), in one transaction.
  * Returns the cancelled order, or null if the order was no longer cancellable.
  */
 export const cancelUnpaidOrder = async (
-    orderId: Id,
+    orderId: string,
     reason: string,
     { source = 'system' }: { source?: 'system' | 'admin' } = {}
-): Promise<OrderDocument | null> => {
-    const order = await Order.findOneAndUpdate(
-        {
-            _id: orderId,
-            fulfillmentStatus: { $nin: ['Cancelled', 'Delivered'] },
-            paymentStatus: { $in: ['Unpaid', 'Refunded'] }
-        },
-        { $set: { fulfillmentStatus: 'Cancelled', cancelledAt: new Date(), cancellationReason: reason, cancelledBy: source, reservationExpiresAt: null } },
-        { returnDocument: 'after' }
-    );
-    if (!order) return null;
-    // Only while still cancelled and unpaid: a payment that arrived meanwhile claims the order and
-    // keeps its stock (the order is then revived), so releasing it now would let it be sold twice
-    await releaseOrderStock(order._id, { onlyIfCancelled: true, unlessPaid: true });
-    await Payment.updateMany(
-        { orderId: order._id, status: 'Initiated' },
-        { $set: { status: 'Failed', errorMessage: reason } }
-    );
-    return order;
+): Promise<OrderRecord | null> => {
+    const cancelled = await withTransaction(async (tx) => {
+        const result = await tx
+            .update(orders)
+            .set({ fulfillmentStatus: 'Cancelled', cancelledAt: new Date(), cancellationReason: reason, cancelledBy: source, reservationExpiresAt: null })
+            .where(and(
+                eq(orders._id, orderId),
+                notInArray(orders.fulfillmentStatus, ['Cancelled', 'Delivered']),
+                inArray(orders.paymentStatus, ['Unpaid', 'Refunded'])
+            ));
+        if (affectedRows(result) !== 1) return null;
+        // The order as the cancellation left it (the response shows it before the restock flag flips)
+        const order = await loadOrder(tx, orderId);
+        // Only while still cancelled and unpaid: a payment that claimed the order keeps its stock
+        await releaseOrderStock(orderId, { tx, onlyIfCancelled: true, unlessPaid: true });
+        await tx
+            .update(payments)
+            .set({ status: 'Failed', errorMessage: reason })
+            .where(and(eq(payments.orderId, orderId), eq(payments.status, 'Initiated')));
+        return order;
+    });
+    return cancelled;
 };
 
 /**
@@ -233,27 +265,37 @@ export const cancelUnpaidOrder = async (
 export const releaseExpiredReservations = async (
     { limit = 100, beforeCancel, shouldStop = () => false }: {
         limit?: number;
-        beforeCancel?: (orderId: Types.ObjectId) => Promise<boolean>;
+        beforeCancel?: (orderId: string) => Promise<boolean>;
         shouldStop?: () => boolean;
     } = {}
 ) => {
-    const expired = await Order.find({
-        paymentStatus: 'Unpaid',
-        fulfillmentStatus: 'Pending',
-        reservationExpiresAt: { $ne: null, $lte: new Date() }
-    }).select('_id').limit(limit).lean();
+    const now = new Date();
+    // Uses idx_orders_reservation (payment_status, fulfillment_status, reservation_expires_at)
+    const expired = await db
+        .select({ _id: orders._id })
+        .from(orders)
+        .where(and(
+            eq(orders.paymentStatus, 'Unpaid'),
+            eq(orders.fulfillmentStatus, 'Pending'),
+            isNotNull(orders.reservationExpiresAt),
+            lte(orders.reservationExpiresAt, now)
+        ))
+        .limit(limit);
 
     let released = 0;
     let paidLate = 0;
     let deferred = 0;
-    // Repair: orders whose restock didn't happen after cancelling (e.g. the process stopped in between).
-    // Old orders without the stockReleased field are left alone.
-    const stuck = await Order.find({
-        fulfillmentStatus: 'Cancelled',
-        stockReleased: false,
-        requiresRefund: { $ne: true },
-        cancelledAt: { $lte: new Date(Date.now() - 2 * 60 * 1000) }
-    }).select('_id').limit(limit).lean();
+    // Repair: cancelled orders whose stock is still held (a restock that failed and rolled back)
+    const stuck = await db
+        .select({ _id: orders._id })
+        .from(orders)
+        .where(and(
+            eq(orders.fulfillmentStatus, 'Cancelled'),
+            eq(orders.stockReleased, false),
+            eq(orders.requiresRefund, false),
+            lte(orders.cancelledAt, new Date(Date.now() - 2 * 60 * 1000))
+        ))
+        .limit(limit);
     for (const { _id } of stuck) {
         try {
             // unlessPaid: a late payment may be claiming this order right now (see cancelUnpaidOrder)
@@ -286,4 +328,4 @@ export const releaseExpiredReservations = async (
     return { checked: expired.length, released, paidLate, deferred };
 };
 
-export const isValidId = (id: unknown): boolean => Boolean(id) && mongoose.isValidObjectId(id);
+export const isValidId = (id: unknown): boolean => isId(id);

@@ -1,11 +1,11 @@
 import type { AuthUser, UserRole } from './auth.js';
-import type { OrderDocument } from '../models/order.model.js';
-import type { PaymentDocument } from '../models/payment.model.js';
+import type { OrderRecord } from '../repositories/orders.js';
+import type { PaymentRecord } from '../repositories/payments.js';
 
 /** Set by verifyRazorpayPayment once the checkout signature and ownership have been checked. */
 export interface PaymentVerificationData {
-    order: OrderDocument;
-    payment: PaymentDocument;
+    order: OrderRecord;
+    payment: PaymentRecord;
     razorpayOrderId: string;
     razorpayPaymentId: string;
 }

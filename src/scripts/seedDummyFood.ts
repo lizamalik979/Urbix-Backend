@@ -12,10 +12,10 @@
 import 'dotenv/config';
 import fs from 'fs/promises';
 import path from 'path';
-import { fileURLToPath } from 'url';
-import mongoose from 'mongoose';
-import { connectDB } from '../db/MongoDB.js';
-import { Product } from '../models/product.model.js';
+import { fileURLToPath, pathToFileURL } from 'url';
+import { inArray, isNotNull, sql } from 'drizzle-orm';
+import { db, closeDb } from '../db/pool.js';
+import { products } from '../db/schema/products.js';
 import { importProductsCsv, formatImportError } from '../services/productImport.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -28,15 +28,33 @@ const arg = (name: string): string | undefined => {
 };
 const has = (name: string): boolean => process.argv.includes(`--${name}`);
 
-/** Products whose every variant has a DMY- SKU (a real product that reuses one dummy SKU is left alone). */
-const removeDummies = async (dryRun: boolean) => {
-    const candidates = await Product.find({ 'variants.sku': DUMMY_SKU }).select('name variants.sku').lean<{ _id: unknown; name: string; variants: { sku?: string }[] }[]>();
-    const dummies = candidates.filter((p) => p.variants.length > 0 && p.variants.every((v) => DUMMY_SKU.test(v.sku || '')));
-    if (!dryRun && dummies.length > 0) await Product.deleteMany({ _id: { $in: dummies.map((p) => p._id) } });
-    console.log(`${dryRun ? 'Would delete' : 'Deleted'} ${dummies.length} dummy product${dummies.length === 1 ? '' : 's'}`);
+/**
+ * The dummy products: those whose every variant has a DMY- SKU (a real product that reuses one dummy SKU is
+ * left alone). JSON_SEARCH finds the candidates (case-insensitively); the exact, case-sensitive test is DUMMY_SKU.
+ */
+export const findDummyProducts = async (): Promise<{ _id: string; name: string }[]> => {
+    const candidates = await db
+        .select({ _id: products._id, name: products.name, variants: products.variants })
+        .from(products)
+        .where(isNotNull(sql`JSON_SEARCH(${products.variants}, 'one', 'DMY-%', NULL, '$[*].sku')`));
+    return candidates
+        .filter((p) => p.variants.length > 0 && p.variants.every((v) => DUMMY_SKU.test(v.sku || '')))
+        .map(({ _id, name }) => ({ _id, name }));
 };
 
-const importFile = async (file: string, dryRun: boolean): Promise<boolean> => {
+/** Deletes the dummy products (their search terms go with them); returns how many there were. */
+export const removeDummies = async (dryRun: boolean): Promise<number> => {
+    const dummies = await findDummyProducts();
+    if (!dryRun && dummies.length > 0) {
+        for (let i = 0; i < dummies.length; i += 500) {
+            await db.delete(products).where(inArray(products._id, dummies.slice(i, i + 500).map((p) => p._id)));
+        }
+    }
+    console.log(`${dryRun ? 'Would delete' : 'Deleted'} ${dummies.length} dummy product${dummies.length === 1 ? '' : 's'}`);
+    return dummies.length;
+};
+
+export const importFile = async (file: string, dryRun: boolean): Promise<boolean> => {
     const report = await importProductsCsv(await fs.readFile(file, 'utf8'), { dryRun, createCategories: true });
 
     if (report.errors.length > 0) {
@@ -60,7 +78,7 @@ const importFile = async (file: string, dryRun: boolean): Promise<boolean> => {
 
 const main = async () => {
     const dryRun = has('dry-run');
-    await connectDB();
+    // The MySQL pool is created from DATABASE_URL on the first query
 
     if (has('remove')) {
         await removeDummies(dryRun);
@@ -82,9 +100,12 @@ const main = async () => {
     if (files.length > 1) console.log(`\nDone: ${files.length} files in ${((Date.now() - started) / 1000).toFixed(1)} s`);
 };
 
-main()
-    .catch((err) => {
-        console.error(err);
-        process.exitCode = 1;
-    })
-    .finally(() => mongoose.disconnect());
+// Run only as a script (tests import the functions above)
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+    main()
+        .catch((err) => {
+            console.error(err);
+            process.exitCode = 1;
+        })
+        .finally(() => closeDb());
+}

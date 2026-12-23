@@ -47,10 +47,9 @@ router.route('/login').post(loginGuard, login)
 router.route('/admin').post(loginGuard, adminLogin)
 router.route('/logout').post(logout)
 
-// One-time codes (OTP) are switched off for now. To bring them back, re-add these routes and the
-// `code` / `channel` check in register (services/otp.ts, models/otp.model.ts and the limiters are kept):
+// Email sign-up codes (OTP) are switched off for now. To bring them back, re-add this route and a `code`
+// check (consumeOtp) in register (services/otp.ts, domain/otp.ts, the otps table and the limiters are kept):
 // router.route('/otp/send').post(otpSendBody, otpSendIpLimiter, otpSendRecipientLimiter, sendOtp)
-// router.route('/otp/login').post(otpLoginBody, otpVerifyLimiter, loginWithOtp)
 
 // Forgot password: email a reset link, then set the new password with the link's token
 router.route('/password/forgot').post(forgotPasswordBody, passwordForgotIpLimiter, passwordForgotEmailLimiter, forgotPassword)

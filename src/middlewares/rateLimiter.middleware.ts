@@ -2,23 +2,24 @@ import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import jwt from 'jsonwebtoken';
 import type { NextFunction, Request, Response } from 'express';
 import type { RateLimitRequestHandler } from 'express-rate-limit';
-import { MongoRateLimitStore } from '../utils/mongoRateLimitStore.js';
+import { MysqlRateLimitStore } from '../utils/mysqlRateLimitStore.js';
 import { readDeviceId } from '../utils/deviceCookie.js';
 
 /**
  * Rate limits.
  *
- * RATE_LIMIT_STORE=mongo (default in production) keeps counters in MongoDB so the limits hold across
- * every instance (Render scaling, Vercel functions). RATE_LIMIT_STORE=memory counts per process; fine for
- * local development and single-instance hosting. Each limited request costs one small DB write with the
- * mongo store.
+ * RATE_LIMIT_STORE=mysql (default in production) keeps counters in MySQL (rate_limits) so the limits hold
+ * across every instance. RATE_LIMIT_STORE=memory counts per process; fine for local development and
+ * single-instance hosting. Each limited request costs one small DB write with the mysql store. (`mongo`, the
+ * old value, means mysql.)
  *
  * Login is limited per account *and* per IP: many shoppers share one IP on mobile networks, so a tight
  * per-IP login limit would lock out innocent people; a tight per-account limit stops password guessing.
  * Browsers that have logged in to the account before (device cookie, utils/deviceCookie.ts) get their
  * own per-device bucket, so an attacker failing on purpose can't lock the owner out.
  */
-const useMongo = (process.env.RATE_LIMIT_STORE || (process.env.NODE_ENV === 'production' ? 'mongo' : 'memory')) === 'mongo';
+const storeSetting = (process.env.RATE_LIMIT_STORE || (process.env.NODE_ENV === 'production' ? 'mysql' : 'memory')).trim().toLowerCase();
+const useDbStore = storeSetting === 'mysql' || storeSetting === 'mongo';
 
 const tooMany = (message: string) => ({ statusCode: 429, success: false, message, data: {} });
 
@@ -42,7 +43,7 @@ const makeLimiter = ({ name, windowMs, limit, message, keyGenerator, skipSuccess
     // If the store is unreachable, let the request through rather than taking the API down
     passOnStoreError: true,
     ...(keyGenerator && { keyGenerator }),
-    ...(useMongo && { store: new MongoRateLimitStore({ prefix: `${name}:` }) })
+    ...(useDbStore && { store: new MysqlRateLimitStore({ prefix: `${name}:` }) })
 });
 
 const ipKey = (req: Request): string => ipKeyGenerator(req.ip || '');
@@ -109,27 +110,13 @@ export const newsletterLimiter = makeLimiter({
     keyGenerator: ipKey
 });
 
-// Codes cost money (SMS) and can be used to spam someone's phone or inbox: limit sends per recipient and per IP
-const mobileFromBody = (req: Request): string => String(req.body?.mobile || '').replace(/\D/g, '').slice(-10);
-
-/**
- * Who receives the code: the email address for channel 'email', else the mobile number. Only for routes whose
- * body validator sets `channel` and whose controller sends or checks the code over that same channel.
- */
-const otpRecipientFromBody = (req: Request): string => {
-    if (req.body?.channel === 'email') {
-        const email = emailFromBody(req);
-        return email ? `email:${email}` : '';
-    }
-    return mobileFromBody(req);
-};
-
+// Codes can be used to spam someone's inbox: limit sends per recipient and per IP
 export const otpSendRecipientLimiter = makeLimiter({
     name: 'otp-send-to',
     windowMs: 60 * 60 * 1000,
     limit: 5,
-    message: "Too many codes requested for this number or email address. Please try again in an hour.",
-    keyGenerator: (req: Request) => otpRecipientFromBody(req) || `ip:${ipKey(req)}`
+    message: "Too many codes requested for this email address. Please try again in an hour.",
+    keyGenerator: (req: Request) => emailFromBody(req) || `ip:${ipKey(req)}`
 });
 
 export const otpSendIpLimiter = makeLimiter({
@@ -141,25 +128,14 @@ export const otpSendIpLimiter = makeLimiter({
 });
 
 // Each code allows 5 tries (services/otp.ts); this also caps guesses across repeated resends.
-// Both limiters share one counter per mobile number.
-const otpVerifyConfig = {
+/** Sign-up (/register) with a code: keyed on the email address the code was sent to. */
+export const registerVerifyLimiter = makeLimiter({
     name: 'otp-verify',
     windowMs: 15 * 60 * 1000,
     limit: 15,
     message: "Too many verification attempts. Please try again in 15 minutes.",
-    skipSuccessfulRequests: true
-};
-
-/** Mobile login (/otp/login): always keyed on the mobile number, whatever else the body says. */
-export const otpVerifyLimiter = makeLimiter({
-    ...otpVerifyConfig,
-    keyGenerator: (req: Request) => mobileFromBody(req) || `ip:${ipKey(req)}`
-});
-
-/** Sign-up (/register): keyed on the number or email address the code was sent to. */
-export const registerVerifyLimiter = makeLimiter({
-    ...otpVerifyConfig,
-    keyGenerator: (req: Request) => otpRecipientFromBody(req) || `ip:${ipKey(req)}`
+    skipSuccessfulRequests: true,
+    keyGenerator: (req: Request) => emailFromBody(req) || `ip:${ipKey(req)}`
 });
 
 // Reset emails: stop one inbox being flooded, and one network from mailing many inboxes
@@ -242,23 +218,4 @@ export const paymentVerifyLimiter = makeLimiter({
     limit: Number(process.env.PAYMENT_VERIFY_RATE_LIMIT || 30),
     message: "Too many payment verification attempts. Please wait a few minutes and try again.",
     keyGenerator: accountKey
-});
-
-// ---------- shopping assistant ----------
-// Every message costs a model call: limit per signed-in shopper, else per IP. Run after optionalUser.
-export const assistantChatLimiter = makeLimiter({
-    name: 'assistant-chat',
-    windowMs: 10 * 60 * 1000,
-    limit: Math.max(1, Number(process.env.ASSISTANT_RATE_LIMIT) || 40),
-    message: "You're sending messages very quickly. Please wait a few minutes and try again.",
-    keyGenerator: (req: Request) => (req.user?.id ? `u:${req.user.id}` : `ip:${ipKey(req)}`)
-});
-
-// New chats per IP (each guest chat has its own message allowance)
-export const assistantSessionLimiter = makeLimiter({
-    name: 'assistant-session',
-    windowMs: 60 * 60 * 1000,
-    limit: 30,
-    message: "Too many new chats from this network. Please try again later.",
-    keyGenerator: ipKey
 });

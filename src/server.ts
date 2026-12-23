@@ -2,20 +2,17 @@
 // before any module (e.g. the Razorpay client in order.controller) reads them.
 import "dotenv/config";
 import { app } from "./app.js";
-import { connectDB } from "./db/MongoDB.js";
-import mongoose from "mongoose";
+import { pingDb } from "./db/pool.js";
+import { migrateDatabase } from "./db/migrate.js";
+import { deleteExpiredRows } from "./services/expiredRows.js";
 import { runPaymentJobs } from "./services/paymentJobs.js";
 import { logger } from "./utils/logger.js";
 import { runBackfills } from "./services/backfills.js";
 import { isMediaStorageConfigured } from "./utils/mediaStorage.js";
 import { isMailConfigured } from "./utils/mailService.js";
-import { assistantConfig, assistantUnavailableReason } from "./services/assistant/config.js";
-import { runEmbeddingSync } from "./services/assistant/embeddingSync.js";
 
-// Ignore filter keys that aren't in the schema instead of passing them to MongoDB
-mongoose.set("strictQuery", true);
 
-const REQUIRED_ENV = ["MONGODB_URI", "JWT_TOKEN_SECRET", "ADMIN_JWT_SECRET"];
+const REQUIRED_ENV = ["DATABASE_URL", "JWT_TOKEN_SECRET", "ADMIN_JWT_SECRET"];
 const missing = REQUIRED_ENV.filter((key) => !process.env[key]);
 if (missing.length) {
   console.error(`Missing required environment variables: ${missing.join(", ")}`);
@@ -43,12 +40,17 @@ if (!isMediaStorageConfigured()) {
   console.warn("[config] FTP_HOST / FTP_USER / FTP_PASSWORD / MEDIA_PUBLIC_URL not set: product image uploads are disabled");
 }
 
-const assistantOff = assistantUnavailableReason();
-if (assistantOff) {
-  console.warn(`[config] ${assistantOff}: the shopping assistant (/api/v1/assistant) is switched off`);
-}
-
 const port = process.env.PORT || 4000;
+
+/**
+ * MySQL: check the connection and apply pending migrations (Hostinger's Node apps have no release step; a
+ * named lock keeps concurrent starts from migrating twice).
+ */
+const connectDatabases = async (): Promise<void> => {
+  const version = await pingDb();
+  await migrateDatabase();
+  console.log(`\n MySQL connected (${version}), schema up to date`);
+};
 
 // One-off upgrades of older records (idempotent, cheap once done); never blocks requests
 const startBackfills = () => {
@@ -57,11 +59,11 @@ const startBackfills = () => {
 
 // On Vercel the platform invokes the exported app per request; elsewhere run a long-lived server.
 if (process.env.VERCEL) {
-  connectDB()
+  connectDatabases()
     .then(startBackfills)
-    .catch((err) => console.error("MongoDB connection failed:", err.message));
+    .catch((err) => console.error("Database connection failed:", err.message));
 } else {
-  connectDB()
+  connectDatabases()
     .then(() => {
       app.listen(port, () => {
         console.log(`Server running on port ${port}`);
@@ -73,14 +75,13 @@ if (process.env.VERCEL) {
       setInterval(runJobs, 5 * 60 * 1000).unref();
       runJobs();
       startBackfills();
-      // Shopping assistant: re-embed changed products for meaning-based search (job-locked like the above)
-      const embedMinutes = Number(process.env.ASSISTANT_EMBED_SYNC_MINUTES ?? 30);
-      if (!assistantOff && assistantConfig.vectorSearch && embedMinutes > 0) {
-        setInterval(runEmbeddingSync, embedMinutes * 60 * 1000).unref();
-      }
+      // Expired codes, reset links, logged-out tokens and rate-limit counters (MongoDB's TTL indexes did this)
+      const cleanExpired = () => deleteExpiredRows().catch((err: unknown) => logger.error("expired-rows.failed", { err }));
+      setInterval(cleanExpired, 60 * 60 * 1000).unref();
+      cleanExpired();
     })
     .catch((err) => {
-      console.error("MongoDB connection failed:", err.message);
+      console.error("Database connection failed:", err.message);
       process.exit(1);
     });
 }
