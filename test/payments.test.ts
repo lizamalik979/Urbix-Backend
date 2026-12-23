@@ -1,16 +1,17 @@
-import { test, describe, before, mock } from 'node:test';
+import { test, describe, before } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'crypto';
-import mongoose from 'mongoose';
 import type { Request, Response } from 'express';
 import { CURRENCY, toPaise, fromPaise, expectedPaise, isStoreCurrency } from '../src/utils/money.js';
 import { withRetry, isTransientError, backoffDelay, TimeoutError } from '../src/utils/retry.js';
 import { isValidHmac, isValidCheckoutSignature, mismatchReason, refundStateOf, summarizeAttempts, toAttempt } from '../src/services/razorpay.js';
 import { verifyWebhookSignature, verifyRazorpayPayment } from '../src/middlewares/paymentVerification.middleware.js';
-import { Payment, toPublicPayment } from '../src/models/payment.model.js';
-import { Order, ORDER_STAGES, ORDER_TRANSITIONS, toPublicOrder } from '../src/models/order.model.js';
-import { User } from '../src/models/user.model.js';
-import { removeOrderedItemsFromCart } from '../src/services/paymentLifecycle.js';
+import { paymentJson, toPublicPayment, type PaymentRecord } from '../src/repositories/payments.js';
+import { orderJson, toPublicOrder, type OrderRecord } from '../src/repositories/orders.js';
+import { ORDER_PAYMENT_STATUSES, ORDER_STAGES, ORDER_TRANSITIONS } from '../src/domain/orders.js';
+import { PAYMENT_STATUSES } from '../src/domain/payments.js';
+import { cartLinesToRemove } from '../src/services/paymentLifecycle.js';
+import { newId } from '../src/db/ids.js';
 
 before(() => {
     process.env.LOG_LEVEL = 'silent';
@@ -290,22 +291,12 @@ describe('refunds', () => {
 });
 
 describe('payment statuses', () => {
-    const id = () => new mongoose.Types.ObjectId();
-    const payment = (status: string) => new Payment({ orderId: id(), userId: id(), amount: 10, status });
-    const order = (paymentStatus: string) => new Order({
-        userId: id(), subTotal: 10, grandTotal: 10, paymentStatus,
-        items: [{ productId: id(), quantity: 1, priceAtTimeOfPurchase: 10, name: 'Tee' }],
-        shippingAddress: { firstName: 'A', phone: '9876543210', street: 'S', city: 'C', state: 'S', zipcode: '1', country: 'India' }
-    });
-
     test('payments: Initiated, Success, Failed, Refunded', () => {
-        for (const s of ['Initiated', 'Success', 'Failed', 'Refunded']) assert.equal(payment(s).validateSync(), undefined, s);
-        for (const s of ['Authorized', 'Partially_Refunded']) assert.ok(payment(s).validateSync()?.errors.status, s);
+        assert.deepEqual([...PAYMENT_STATUSES], ['Initiated', 'Success', 'Failed', 'Refunded']);
     });
 
     test('orders: Unpaid, Paid, Refunded', () => {
-        for (const s of ['Unpaid', 'Paid', 'Refunded']) assert.equal(order(s).validateSync(), undefined, s);
-        for (const s of ['Partially_Paid', 'Partially_Refunded']) assert.ok(order(s).validateSync()?.errors.paymentStatus, s);
+        assert.deepEqual([...ORDER_PAYMENT_STATUSES], ['Unpaid', 'Paid', 'Refunded']);
     });
 });
 
@@ -332,71 +323,93 @@ describe('order stages', () => {
     });
 });
 
-describe('responses do not leak internal data', () => {
-    const id = () => new mongoose.Types.ObjectId();
+const now = new Date('2026-12-01T10:00:00.000Z');
 
-    test('payment JSON never includes raw gateway data or legacy ids', () => {
-        const payment = new Payment({
-            orderId: id(), userId: id(), razorpayOrderId: 'order_1', amount: 1099, amountPaise: 109900,
-            gatewayResponse: { order: { id: 'order_1' } }
-        });
-        payment.set('transactionId', 'COD-ABC123', { strict: false });
-        assert.equal(payment.currency, 'INR');
-        assert.equal(payment.paymentProvider, 'Razorpay');
-        const json = payment.toJSON() as Record<string, unknown>;
+const paymentRow = (overrides: Partial<PaymentRecord> = {}): PaymentRecord => ({
+    _id: newId(), orderId: newId(), userId: newId(), razorpayOrderId: 'order_1', razorpayPaymentId: null,
+    paymentProvider: 'Razorpay', paymentMethod: null, amount: 1099, amountPaise: 109900, currency: 'INR',
+    status: 'Initiated', attemptsVersion: 3, failedAttempts: 0, succeededOnAttempt: null, refundedPaise: null,
+    amountRefunded: null, lastRefundedAt: null, extraPaymentIds: null, refundedExtraPaymentIds: null,
+    errorMessage: null, lastReconciledAt: null, createdAt: now, updatedAt: now, ...overrides
+});
+
+const orderRecord = (overrides: Partial<OrderRecord> = {}): OrderRecord => {
+    const _id = newId();
+    return {
+        _id, userId: newId(), razorpayOrderId: 'order_1', orderNumber: null, subTotal: 10, taxAmount: 0, shippingCost: 10,
+        discountAmount: 0, grandTotal: 20, shipFirstName: 'A', shipLastName: '', shipEmail: null, shipPhone: '9876543210',
+        shipStreet: 'S', shipCity: 'C', shipState: 'S', shipZipcode: '1', shipCountry: 'India', fulfillmentStatus: 'Pending',
+        paymentStatus: 'Unpaid', coupon: '', idempotencyKey: 'user:key', notes: '', keepCart: false, stockReleased: false,
+        reservationExpiresAt: null, cancelledBy: null, requiresRefund: false, deliveredAt: null, cancelledAt: null,
+        cancellationReason: null, createdAt: now, updatedAt: now,
+        items: [{ _id: newId(), orderId: _id, position: 0, productId: newId(), variantId: null, quantity: 1, priceAtTimeOfPurchase: 10, name: 'Tee', category: 'General', size: 'M', image: [] }],
+        ...overrides
+    };
+};
+
+describe('responses do not leak internal data', () => {
+    test('payment JSON never includes raw gateway data or internal counters', () => {
+        const json = paymentJson(paymentRow(), []) as Record<string, unknown>;
         for (const key of ['gatewayResponse', 'transactionId', 'attemptsVersion']) assert.ok(!(key in json), `${key} should not be serialized`);
-        const pub = toPublicPayment(payment);
+        assert.equal(json.currency, 'INR');
+        assert.equal(json.paymentProvider, 'Razorpay');
+        // Unset optional fields stay absent, as before
+        for (const key of ['refundedPaise', 'amountRefunded', 'extraPaymentIds']) assert.ok(!(key in json), key);
+        const pub = toPublicPayment(paymentRow());
         assert.ok(pub);
         assert.deepEqual(Object.keys(pub).sort(), [
             '_id', 'amount', 'amountRefunded', 'createdAt', 'currency', 'failedAttempts', 'orderId', 'paymentMethod',
             'razorpayOrderId', 'razorpayPaymentId', 'status', 'succeededOnAttempt', 'updatedAt'
         ]);
+        assert.equal(pub.amountRefunded, 0);
     });
 
-    test('new orders get no generated order number; the Razorpay order id is the reference', async () => {
-        const order = new Order({
-            userId: id(), razorpayOrderId: 'order_1', subTotal: 10, grandTotal: 20, idempotencyKey: 'user:key',
-            items: [{ productId: id(), quantity: 1, priceAtTimeOfPurchase: 10, name: 'Tee' }],
-            shippingAddress: { firstName: 'A', phone: '9876543210', street: 'S', city: 'C', state: 'S', zipcode: '1', country: 'India' }
-        });
-        await order.validate();
-        assert.equal(order.orderNumber, undefined);
-        assert.ok(!('idempotencyKey' in order.toJSON()));
+    test('new orders get no generated order number; the Razorpay order id is the reference', () => {
+        const order = orderRecord();
+        const json = orderJson(order) as Record<string, unknown>;
+        assert.ok(!('orderNumber' in json));
+        assert.ok(!('idempotencyKey' in json));
         const pub = toPublicOrder(order) as Record<string, unknown>;
         assert.equal(pub.razorpayOrderId, 'order_1');
         for (const key of ['orderNumber', 'idempotencyKey', 'stockReleased', 'requiresRefund', 'cancelledBy', 'userId']) {
             assert.ok(!(key in pub), `${key} should not be public`);
         }
     });
+
+    test('order JSON keeps the old virtuals and re-nests the shipping address', () => {
+        const order = orderRecord({ paymentStatus: 'Paid', fulfillmentStatus: 'Placed', shipEmail: 'a@example.test' });
+        const json = orderJson(order, { payments: [{ paymentProvider: 'Razorpay', paymentMethod: 'upi' }] }) as Record<string, unknown>;
+        assert.equal(json.amount, 20);
+        assert.equal(json.status, 'Placed');
+        assert.equal(json.payment, true);
+        assert.equal(json.paymentMethod, 'upi');
+        assert.equal(json.paymentProvider, 'Razorpay');
+        assert.equal(json.id, order._id);
+        assert.equal(json.date, now.getTime());
+        assert.deepEqual(json.address, json.shippingAddress);
+        assert.deepEqual(json.shippingAddress, {
+            firstName: 'A', lastName: '', email: 'a@example.test', phone: '9876543210', street: 'S', city: 'C', state: 'S', zipcode: '1', country: 'India'
+        });
+        // Without an email the field is absent
+        assert.ok(!('email' in (orderJson(orderRecord()).shippingAddress)));
+    });
 });
 
 describe('clearing the cart after payment', () => {
-    const userId = new mongoose.Types.ObjectId();
-    const productId = new mongoose.Types.ObjectId();
+    const userId = newId();
+    const productId = newId();
     const items = [{ productId, size: '150 g', quantity: 1 }];
 
-    const unsetsFor = async (order: Parameters<typeof removeOrderedItemsFromCart>[0]) => {
-        const updateOne = mock.method(User, 'updateOne', async () => ({ acknowledged: true }));
-        try {
-            await removeOrderedItemsFromCart(order);
-            return updateOne.mock.calls.map((call) => call.arguments[1]);
-        } finally {
-            updateOne.mock.restore();
-        }
-    };
-
-    test('a cart order removes its lines from the cart', async () => {
-        const updates = await unsetsFor({ userId, items } as unknown as Parameters<typeof removeOrderedItemsFromCart>[0]);
-        assert.deepEqual(updates, [{ $unset: { [`cartData.${productId}.150 g`]: '' } }]);
+    test('a cart order removes its lines from the cart', () => {
+        assert.deepEqual(cartLinesToRemove({ userId, items }), [{ productId, label: '150 g' }]);
     });
 
-    test('a "Buy now" order (keepCart) leaves the cart alone', async () => {
-        const updates = await unsetsFor({ userId, items, keepCart: true } as unknown as Parameters<typeof removeOrderedItemsFromCart>[0]);
-        assert.deepEqual(updates, []);
+    test('a "Buy now" order (keepCart) leaves the cart alone', () => {
+        assert.deepEqual(cartLinesToRemove({ userId, items, keepCart: true }), []);
     });
 
-    test('keepCart is stored on the order and defaults to false', () => {
-        assert.equal(new Order({}).keepCart, false);
-        assert.equal(new Order({ keepCart: true }).keepCart, true);
+    test('lines without a usable label are skipped, repeated lines removed once', () => {
+        const lines = cartLinesToRemove({ userId, items: [...items, ...items, { productId, size: null }, { productId, size: 'a.b' }] });
+        assert.deepEqual(lines, [{ productId, label: '150 g' }]);
     });
 });

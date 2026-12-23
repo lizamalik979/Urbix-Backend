@@ -1,6 +1,7 @@
 import crypto from 'crypto';
-import { Order } from '../models/order.model.js';
-import { Payment } from '../models/payment.model.js';
+import { db } from '../db/pool.js';
+import { loadOrder } from '../repositories/orders.js';
+import { loadPaymentByRazorpayOrder } from '../repositories/payments.js';
 import { ApiError } from '../utils/ApiError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { logger } from '../utils/logger.js';
@@ -33,17 +34,17 @@ export const verifyRazorpayPayment = asyncHandler(async (req, _res, next) => {
 
     // Our record for this Razorpay order. Matching on the gateway order id means a valid signature for a
     // different (e.g. cheaper) order can never settle this one.
-    const payment = await Payment.findOne({ razorpayOrderId: gatewayOrderId });
+    const payment = await loadPaymentByRazorpayOrder(db, gatewayOrderId);
     if (!payment) throw new ApiError(404, 'No checkout was found for this Razorpay order');
-    if (orderId !== undefined && orderId !== null && String(orderId) !== payment.orderId.toString()) {
+    if (orderId !== undefined && orderId !== null && String(orderId).toLowerCase() !== payment.orderId) {
         throw new ApiError(400, 'Payment verification failed: payment does not belong to this order');
     }
 
-    const order = await Order.findById(payment.orderId);
+    const order = await loadOrder(db, payment.orderId);
     if (!order) throw new ApiError(404, 'Order for this payment was not found');
 
     const isAdmin = req.user?.role === 'admin';
-    if (!isAdmin && order.userId.toString() !== String(req.user?.id)) {
+    if (!isAdmin && order.userId !== String(req.user?.id)) {
         throw new ApiError(403, 'Access denied: You do not have permission to verify payment for this order');
     }
 

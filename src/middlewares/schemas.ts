@@ -1,6 +1,9 @@
 import { v, validateBody, type Rule } from '../utils/validate.js';
 import { passwordStrengthError, PASSWORD_MAX_LENGTH } from '../utils/passwordPolicy.js';
-import { ORDER_STATUS_VALUES } from '../controllers/order.controller.js';
+import { ORDER_STAGES } from '../domain/orders.js';
+
+// The statuses an admin can set: the order stages (Pending is reached only through checkout)
+const ORDER_STATUS_VALUES: string[] = [...ORDER_STAGES];
 
 /**
  * Request body rules per route. Types are coerced where that's safe (e.g. a phone number sent as a
@@ -23,11 +26,8 @@ const phone = () => v.string({ max: 20, pattern: /^[0-9+()\-\s]*$/, patternMessa
 const code2fa = (required = false) => v.string({ required, max: 20 });
 
 // ---------- users ----------
-// Mobile numbers are normalized and checked in the controller (services/otp.ts)
+// Mobile numbers are normalized and checked in the controller (utils/mobile.ts)
 const mobile = (required = true) => v.string({ required, max: 20, pattern: /^[0-9+()\-\s]+$/, patternMessage: 'mobile must be a phone number' });
-const otpCode = () => v.string({ required: true, pattern: /^\d{6}$/, patternMessage: 'code must be the 6-digit number we sent you' });
-// How the sign-up code is sent: SMS to `mobile` or an email to `email`. Defaults to 'mobile' for older clients.
-const otpChannel = () => v.oneOf(['mobile', 'email'], { default: 'mobile' });
 
 // Sign-up: plain email + password (OTP verification is off for now). `mobile` is an optional contact number.
 export const registerBody = validateBody({
@@ -37,15 +37,11 @@ export const registerBody = validateBody({
     password: password()
 });
 export const loginBody = validateBody({ email: v.email({ required: true }), password: v.string({ required: true, max: 128, trim: false }) });
-// `mobile` is required for channel 'mobile'; `email` for channel 'email' and for purpose 'register'
-// (checked in the controller). Email codes are only for sign-up.
+// Sign-up code, emailed to the address being registered (route switched off for now)
 export const otpSendBody = validateBody({
-    mobile: mobile(false),
-    purpose: v.oneOf(['login', 'register'], { required: true }),
-    email: v.email(),
-    channel: otpChannel()
+    email: v.email({ required: true }),
+    purpose: v.oneOf(['register'], { default: 'register' })
 });
-export const otpLoginBody = validateBody({ mobile: mobile(), code: otpCode() });
 export const forgotPasswordBody = validateBody({ email: v.email({ required: true }) });
 export const resetPasswordBody = validateBody({
     token: v.string({ required: true, pattern: /^[a-f0-9]{64}$/, patternMessage: 'This reset link is invalid. Please request a new one.' }),
@@ -75,7 +71,7 @@ export const userIdBody = validateBody({ userId: v.objectId(), id: v.objectId() 
 // ---------- account: wishlist and address book ----------
 export const wishlistBody = validateBody({ productId: v.objectId({ required: true }) });
 
-// Same limits as an order's shipping address (models/order.model.ts); add and update send the whole address
+// Same limits as an order's shipping address (orders.ship_* columns); add and update send the whole address
 const savedAddressFields = {
     label: v.oneOf(['Home', 'Work', 'Other'], { default: 'Home' }),
     firstName: v.string({ required: true, max: 60 }),

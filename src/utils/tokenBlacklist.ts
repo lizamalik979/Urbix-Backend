@@ -1,4 +1,6 @@
-import { TokenBlacklist } from '../models/tokenBlacklist.model.js';
+import { and, eq, gt } from 'drizzle-orm';
+import { db } from '../db/pool.js';
+import { tokenBlacklist } from '../db/schema/users.js';
 import jwt, { type JwtPayload } from 'jsonwebtoken';
 import type { Request } from 'express';
 import crypto from 'crypto';
@@ -41,7 +43,12 @@ export const isTokenBlacklisted = async (token: string | null | undefined): Prom
     if (!token) return false;
     try {
         const tokenHash = hashToken(token);
-        const found = await TokenBlacklist.exists({ tokenHash });
+        // Rows past expiresAt are ignored (MySQL has no TTL index; services/expiredRows.ts deletes them)
+        const [found] = await db
+            .select({ id: tokenBlacklist._id })
+            .from(tokenBlacklist)
+            .where(and(eq(tokenBlacklist.tokenHash, tokenHash), gt(tokenBlacklist.expiresAt, new Date())))
+            .limit(1);
         return Boolean(found);
     } catch (error) {
         console.error("Error checking token blacklist:", (error as Error).message);
@@ -50,7 +57,7 @@ export const isTokenBlacklisted = async (token: string | null | undefined): Prom
 };
 
 /**
- * Add a token to the blacklist with SHA-256 hash and TTL auto-cleanup
+ * Add a token to the blacklist (SHA-256 hash), kept until the token would have expired anyway
  */
 export const blacklistToken = async (token: string | null | undefined) => {
     if (!token) return null;
@@ -66,11 +73,11 @@ export const blacklistToken = async (token: string | null | undefined) => {
         
         const tokenHash = hashToken(cleanToken);
 
-        return await TokenBlacklist.findOneAndUpdate(
-            { tokenHash },
-            { tokenHash, expiresAt },
-            { upsert: true, returnDocument: 'after' }
-        );
+        await db
+            .insert(tokenBlacklist)
+            .values({ tokenHash, expiresAt })
+            .onDuplicateKeyUpdate({ set: { expiresAt, updatedAt: new Date() } });
+        return { tokenHash, expiresAt };
     } catch (error) {
         console.error("Error blacklisting token:", (error as Error).message);
         throw error;

@@ -5,13 +5,17 @@
  *
  * Without --password a strong random password is generated and printed once. For an existing
  * account the password is only replaced when --password (or --reset-password) is given.
+ * Uses the database in DATABASE_URL.
  */
 import 'dotenv/config'
 import crypto from 'crypto'
-import mongoose from 'mongoose'
 import validator from 'validator'
-import { connectDB } from '../db/MongoDB.js'
-import { User } from '../models/user.model.js'
+import { eq, sql } from 'drizzle-orm'
+import type { MySqlUpdateSetSource } from 'drizzle-orm/mysql-core'
+import { closeDb } from '../db/pool.js'
+import { withTransaction } from '../db/tx.js'
+import { users } from '../db/schema/users.js'
+import { hashPassword } from '../services/authTokens.js'
 
 const arg = (flag: string): string | undefined => {
     const i = process.argv.indexOf(flag)
@@ -35,33 +39,48 @@ if (givenPassword !== undefined && (givenPassword.length < 8 || givenPassword.le
 
 const password = givenPassword ?? crypto.randomBytes(12).toString('base64url')
 
-await connectDB()
 try {
-    let user = await User.findOne({ email })
-    let passwordSet = false
+    const hash = await hashPassword(password)
+    const { created, passwordSet } = await withTransaction(async (tx) => {
+        const [user] = await tx
+            .select({ _id: users._id, role: users.role, password: users.password })
+            .from(users)
+            .where(eq(users.email, email))
+            .for('update')
 
-    if (!user) {
-        user = await User.create({ name, email, password, role: 'admin' })
-        passwordSet = true
-        console.log(`Created admin account ${email}`)
-    } else {
+        if (!user) {
+            await tx.insert(users).values({ name, email, password: hash, role: 'admin' })
+            return { created: true, passwordSet: true }
+        }
+
+        const changes: MySqlUpdateSetSource<typeof users> = { updatedAt: new Date() }
+        let bumpTokens = false
         if (user.role !== 'admin') {
-            user.role = 'admin'
+            changes.role = 'admin'
             // Role change: invalidate tokens issued under the old role
-            user.tokenVersion = (user.tokenVersion || 0) + 1
+            bumpTokens = true
         }
-        if (resetPassword || !user.password) {
-            user.password = password
-            passwordSet = true
+        const setPassword = resetPassword || !user.password
+        if (setPassword) {
+            changes.password = hash
+            // A password change signs out every existing session
+            bumpTokens = true
         }
-        await user.save()
-        console.log(`Account ${email} is now an admin${passwordSet ? ' (password replaced)' : ' (password unchanged)'}`)
-    }
+        if (bumpTokens) changes.tokenVersion = sql`${users.tokenVersion} + 1`
+        await tx.update(users).set(changes).where(eq(users._id, user._id))
+        return { created: false, passwordSet: setPassword }
+    })
+
+    if (created) console.log(`Created admin account ${email}`)
+    else console.log(`Account ${email} is now an admin${passwordSet ? ' (password replaced)' : ' (password unchanged)'}`)
 
     if (passwordSet && givenPassword === undefined) {
         console.log(`Generated password: ${password}`)
         console.log('Store it somewhere safe; it is not shown again.')
     }
+} catch (err) {
+    console.error('Error:', err instanceof Error ? err.message : err)
+    process.exitCode = 1
 } finally {
-    await mongoose.disconnect()
+    await closeDb()
 }

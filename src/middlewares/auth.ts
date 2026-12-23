@@ -77,7 +77,7 @@ const authUser = asyncHandler(async (req, res, next) => {
 
 /**
  * Sets req.user when the request carries a valid login, and lets it through as a guest otherwise (including an
- * expired or invalid token). For routes that work for both, like the shopping assistant.
+ * expired or invalid token). For routes that work for both.
  */
 export const optionalUser = asyncHandler(async (req, res, next) => {
     if (extractToken(req)) {

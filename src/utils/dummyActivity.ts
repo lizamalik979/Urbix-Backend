@@ -3,8 +3,9 @@
  * admin panel have realistic activity to show: product ratings and review counts, order history in every
  * fulfilment stage, and customers ranging from no orders to frequent buyers.
  *
- * Pure apart from the ObjectIds: the same products, seed and `now` always give the same names, orders and
- * ratings. Used by scripts/seedDummyActivity.ts, which writes the result and can remove it again.
+ * Pure apart from the ids: the same products, seed and `now` always give the same names, orders and
+ * ratings. Used by scripts/seedDummyActivity.ts (through repositories/dummyActivity.ts), which writes the
+ * result and can remove it again.
  *
  * How dummy data is marked, so it can be found and removed:
  *   users     email ends in @dummy.urbix.test (a reserved .test domain: mail to it never leaves)
@@ -13,7 +14,7 @@
  *   payments  belong to a dummy user's order
  *   reviews   written by a dummy user
  */
-import { Types } from 'mongoose';
+import { newId } from '../db/ids.js';
 import { makeRng } from './dummyCatalog.js';
 
 export const DUMMY_EMAIL_DOMAIN = 'dummy.urbix.test';
@@ -29,10 +30,11 @@ const FREE_DELIVERY_THRESHOLD = 499;
 
 /** A product as the seed script reads it: only active variants with a price. */
 export interface SourceProduct {
-    _id: Types.ObjectId;
+    _id: string;
     name: string;
     category: string;
-    image: string[];
+    /** As stored on the product: URLs, or `{ src }` objects on some older records. */
+    image: unknown[];
     price: number;
     variants: { label: string; price: number }[];
 }
@@ -57,7 +59,7 @@ interface Address {
 }
 
 export interface DummyUser {
-    _id: Types.ObjectId;
+    _id: string;
     name: string;
     email: string;
     emailVerified: boolean;
@@ -66,8 +68,8 @@ export interface DummyUser {
     pincode: string;
     whatsappOptIn: boolean;
     cartData: Record<string, never>;
-    wishlist: Types.ObjectId[];
-    addresses: (Omit<Address, 'firstName' | 'lastName'> & { _id: Types.ObjectId; label: 'Home' | 'Work'; firstName: string; lastName: string; isDefault: boolean; createdAt: Date; updatedAt: Date })[];
+    wishlist: string[];
+    addresses: (Omit<Address, 'firstName' | 'lastName'> & { _id: string; label: 'Home' | 'Work'; firstName: string; lastName: string; isDefault: boolean; createdAt: Date; updatedAt: Date })[];
     createdAt: Date;
     updatedAt: Date;
 }
@@ -75,19 +77,19 @@ export interface DummyUser {
 export type DummyFulfillment = 'Placed' | 'Processing' | 'Shipped' | 'Delivered' | 'Cancelled';
 
 export interface DummyOrder {
-    _id: Types.ObjectId;
-    userId: Types.ObjectId;
+    _id: string;
+    userId: string;
     orderNumber: string;
     items: {
-        _id: Types.ObjectId;
-        productId: Types.ObjectId;
+        _id: string;
+        productId: string;
         variantId: string | null;
         size: string | null;
         quantity: number;
         priceAtTimeOfPurchase: number;
         name: string;
         category: string;
-        image: string[];
+        image: unknown[];
     }[];
     subTotal: number;
     taxAmount: number;
@@ -113,9 +115,9 @@ export interface DummyOrder {
 }
 
 export interface DummyPayment {
-    _id: Types.ObjectId;
-    orderId: Types.ObjectId;
-    userId: Types.ObjectId;
+    _id: string;
+    orderId: string;
+    userId: string;
     paymentProvider: 'Razorpay';
     paymentMethod: string | null;
     amount: number;
@@ -132,9 +134,9 @@ export interface DummyPayment {
 }
 
 export interface DummyReview {
-    _id: Types.ObjectId;
-    productId: Types.ObjectId;
-    userId: Types.ObjectId;
+    _id: string;
+    productId: string;
+    userId: string;
     userName: string;
     rating: number;
     title: string;
@@ -272,20 +274,19 @@ export const generateDummyActivity = (products: SourceProduct[], options: DummyA
         const phone = `${pick(['6', '7', '8', '9'])}${String(int(0, 999_999_999)).padStart(9, '0')}`;
         const joined = new Date(now.getTime() - rand() * days * DAY);
         const home = { phone, street: `${int(1, 400)}, ${pick(STREETS)}`, city, state, zipcode, country: 'India' };
-        const userId = new Types.ObjectId();
+        const userId = newId();
         const addresses: DummyUser['addresses'] = [
-            { _id: new Types.ObjectId(), label: 'Home', firstName, lastName, ...home, isDefault: true, createdAt: joined, updatedAt: joined }
+            { _id: newId(), label: 'Home', firstName, lastName, ...home, isDefault: true, createdAt: joined, updatedAt: joined }
         ];
         if (rand() < 0.3) {
             const [wCity, wState, wPin] = pick(CITIES);
             addresses.push({
-                _id: new Types.ObjectId(), label: 'Work', firstName, lastName, phone, street: `Floor ${int(1, 12)}, ${pick(STREETS)}`,
+                _id: newId(), label: 'Work', firstName, lastName, phone, street: `Floor ${int(1, 12)}, ${pick(STREETS)}`,
                 city: wCity, state: wState, zipcode: `${wPin}${String(int(1, 99)).padStart(3, '0')}`, country: 'India',
                 isDefault: false, createdAt: joined, updatedAt: joined
             });
         }
-        const wishlist = [...new Set(Array.from({ length: weighted([[0, 40], [2, 30], [5, 20], [10, 10]]) }, () => String(weighted(hotWeights)._id)))]
-            .map((id) => new Types.ObjectId(id));
+        const wishlist = [...new Set(Array.from({ length: weighted([[0, 40], [2, 30], [5, 20], [10, 10]]) }, () => weighted(hotWeights)._id))];
 
         users.push({
             _id: userId,
@@ -323,7 +324,7 @@ export const generateDummyActivity = (products: SourceProduct[], options: DummyA
                 const key = `${product._id}|${variant?.label ?? ''}`;
                 if (lines.has(key)) continue;
                 lines.set(key, {
-                    _id: new Types.ObjectId(),
+                    _id: newId(),
                     productId: product._id,
                     variantId: variant?.label ?? null,
                     size: variant?.label ?? null,
@@ -356,7 +357,7 @@ export const generateDummyActivity = (products: SourceProduct[], options: DummyA
             orderSeq += 1;
             const ymd = createdAt.toISOString().slice(0, 10).replace(/-/g, '');
             const order: DummyOrder = {
-                _id: new Types.ObjectId(),
+                _id: newId(),
                 userId,
                 orderNumber: `DMY-${ymd}-${String(orderSeq).padStart(5, '0')}`,
                 items,
@@ -386,7 +387,7 @@ export const generateDummyActivity = (products: SourceProduct[], options: DummyA
             const amountPaise = Math.round(grandTotal * 100);
             const failedAttempts = weighted<number>([[0, 85], [1, 12], [2, 3]]);
             payments.push({
-                _id: new Types.ObjectId(),
+                _id: newId(),
                 orderId: order._id,
                 userId,
                 paymentProvider: 'Razorpay',
@@ -415,7 +416,7 @@ export const generateDummyActivity = (products: SourceProduct[], options: DummyA
                 const reviewedAt = at(deliveredAt.getTime() + int(1, 10) * DAY + int(0, 23) * HOUR);
                 const status = weighted<DummyReview['status']>([['approved', 82], ['pending', 12], ['rejected', 6]]);
                 reviews.push({
-                    _id: new Types.ObjectId(),
+                    _id: newId(),
                     productId: item.productId,
                     userId,
                     userName: `${firstName} ${lastName}`,

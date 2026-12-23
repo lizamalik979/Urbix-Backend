@@ -2,8 +2,10 @@
  * Date handling for the product marketing report (GET /product/:id/marketing): the report ranges, the
  * period they cover (plus the equal period before it, for comparisons) and the chart buckets.
  *
- * Orders are grouped by calendar day in the store's time zone inside MongoDB; the days are rolled up here
- * into weeks or months, so the aggregation needs nothing newer than $dateToString.
+ * Orders are grouped by calendar day in the store's time zone in SQL; the days are rolled up here into weeks
+ * or months. MySQL / MariaDB on shared hosting often have no time-zone tables (CONVERT_TZ with a zone name gives
+ * NULL), so the report shifts UTC times by the zone's offset itself: utcOffsetSegments lists the offsets in force
+ * over the period (several when it crosses a daylight-saving change).
  */
 
 export const MARKETING_RANGES = ['7d', '30d', '90d', '12m', 'all'] as const;
@@ -85,6 +87,69 @@ export function bucketKeys(start: Date, end: Date, bucket: MarketingBucket, time
     for (let t = start.getTime(); t < end.getTime(); t += DAY_MS) add(new Date(t));
     add(end);
     return keys;
+}
+
+const offsetFormatters = new Map<string, Intl.DateTimeFormat>();
+
+/** The offset of `timeZone` from UTC at `date`, in minutes (330 for India). */
+export function utcOffsetMinutes(date: Date, timeZone = REPORT_TIME_ZONE): number {
+    let fmt = offsetFormatters.get(timeZone);
+    if (!fmt) {
+        fmt = new Intl.DateTimeFormat('en-US', {
+            timeZone,
+            hourCycle: 'h23',
+            year: 'numeric',
+            month: 'numeric',
+            day: 'numeric',
+            hour: 'numeric',
+            minute: 'numeric',
+            second: 'numeric'
+        });
+        offsetFormatters.set(timeZone, fmt);
+    }
+    const parts: Record<string, number> = {};
+    for (const p of fmt.formatToParts(date)) if (p.type !== 'literal') parts[p.type] = Number(p.value);
+    const asUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour % 24, parts.minute, parts.second);
+    const whole = Math.floor(date.getTime() / 1000) * 1000;
+    return Math.round((asUtc - whole) / 60_000);
+}
+
+export interface OffsetSegment {
+    /** The segment applies to times before this instant; null for the last one. */
+    until: Date | null;
+    /** UTC offset in minutes during the segment. */
+    offsetMinutes: number;
+}
+
+/**
+ * The UTC offsets of `timeZone` from `start` to `end`, in order: one segment for zones without daylight saving
+ * (India), more when the period crosses a change. Each change is found to the minute.
+ */
+export function utcOffsetSegments(start: Date, end: Date, timeZone = REPORT_TIME_ZONE): OffsetSegment[] {
+    const segments: OffsetSegment[] = [];
+    let current = utcOffsetMinutes(start, timeZone);
+    let t = start.getTime();
+    const last = Math.max(t, end.getTime());
+    while (t < last) {
+        const next = Math.min(t + DAY_MS, last);
+        const offset = utcOffsetMinutes(new Date(next), timeZone);
+        if (offset !== current) {
+            // The change lies in (t, next]: narrow it down to the minute
+            let lo = t;
+            let hi = next;
+            while (hi - lo > 60_000) {
+                const mid = lo + Math.floor((hi - lo) / 2);
+                if (utcOffsetMinutes(new Date(mid), timeZone) === current) lo = mid;
+                else hi = mid;
+            }
+            const changeAt = Math.floor(hi / 60_000) * 60_000;
+            segments.push({ until: new Date(changeAt), offsetMinutes: current });
+            current = offset;
+        }
+        t = next;
+    }
+    segments.push({ until: null, offsetMinutes: current });
+    return segments;
 }
 
 export interface DailyRow {

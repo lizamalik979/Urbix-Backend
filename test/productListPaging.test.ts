@@ -1,10 +1,20 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import mongoose from 'mongoose';
+import { MySqlDialect } from 'drizzle-orm/mysql-core';
+import type { SQL } from 'drizzle-orm';
 import { createTtlCache } from '../src/utils/ttlCache.js';
-import { afterCondition, andFilter, cursorAfter, decodeCursor, encodeCursor } from '../src/utils/keysetPaging.js';
-import { PRODUCT_SORTS, productListFilter, productSortKey, stockFilter, toMongoSort } from '../src/utils/productListFilters.js';
+import { cursorAfter, decodeCursor, encodeCursor, sqlAfter } from '../src/utils/keysetPaging.js';
+import { PRODUCT_SORTS, productOrderBy, productSortKey, sortColumn } from '../src/utils/productListFilters.js';
+import { products } from '../src/db/schema/products.js';
+import { newId } from '../src/db/ids.js';
+import { filterKey } from '../src/services/productListCache.js';
 import { ApiError } from '../src/utils/ApiError.js';
+
+const dialect = new MySqlDialect();
+const render = (condition: SQL) => {
+    const { sql, params } = dialect.sqlToQuery(condition);
+    return { sql, params };
+};
 
 const ID = '64b7f0c2a1b2c3d4e5f60718';
 
@@ -86,25 +96,22 @@ describe('keyset cursors', () => {
         assert.throws(() => decodeCursor(priceCursor, 'newest'), /different sort/);
     });
 
-    test('"after" condition follows the sort direction and breaks ties on _id', () => {
-        const id = new mongoose.Types.ObjectId(ID);
-        assert.deepEqual(afterCondition({ field: 'price', direction: 1 }, { sortKey: 'low-high', value: 99, id: ID }), {
-            $or: [{ price: { $gt: 99 } }, { price: 99, _id: { $gt: id } }]
+    test('"after" condition follows the sort direction and breaks ties on the id', () => {
+        const price = PRODUCT_SORTS['low-high'];
+        assert.deepEqual(render(sqlAfter(sortColumn(price), products._id, price.direction, { sortKey: 'low-high', value: 99, id: ID })), {
+            sql: '(`products`.`price` > ? or (`products`.`price` = ? and `products`.`id` > ?))',
+            params: [99, 99, ID]
         });
-        assert.deepEqual(afterCondition({ field: 'date', direction: -1 }, { sortKey: 'newest', value: 5, id: ID }), {
-            $or: [{ date: { $lt: 5 } }, { date: 5, _id: { $lt: id } }]
+        const newest = PRODUCT_SORTS.newest;
+        assert.deepEqual(render(sqlAfter(sortColumn(newest), products._id, newest.direction, { sortKey: 'newest', value: 5, id: ID })), {
+            sql: '(`products`.`date` < ? or (`products`.`date` = ? and `products`.`id` < ?))',
+            params: [5, 5, ID]
         });
-    });
-
-    test('andFilter keeps the filter, including its own $or and $and', () => {
-        const cond = { $or: [{ a: 1 }] };
-        assert.deepEqual(andFilter({ category: 'X', $or: [{ b: 1 }] }, cond), { category: 'X', $or: [{ b: 1 }], $and: [cond] });
-        assert.deepEqual(andFilter({ $and: [{ c: 1 }] }, cond), { $and: [{ c: 1 }, cond] });
     });
 
     test('cursorAfter reads the sort field of the last row', () => {
         const sort = PRODUCT_SORTS['name-asc'];
-        const raw = cursorAfter({ _id: new mongoose.Types.ObjectId(ID), name: 'Whey' }, sort, 'name-asc');
+        const raw = cursorAfter({ _id: ID, name: 'Whey' }, sort, 'name-asc');
         assert.deepEqual(decodeCursor(raw, 'name-asc'), { sortKey: 'name-asc', value: 'Whey', id: ID });
         assert.equal(cursorAfter(undefined, sort, 'name-asc'), null);
         assert.equal(cursorAfter({ _id: ID }, sort, 'name-asc'), null);
@@ -113,7 +120,7 @@ describe('keyset cursors', () => {
     /** Pages through rows in memory the way listProducts does, applying the "after" condition by hand. */
     test('paging with ties never repeats or skips a row', () => {
         const rows = Array.from({ length: 23 }, (_, i) => ({
-            _id: new mongoose.Types.ObjectId(),
+            _id: newId(),
             price: [100, 100, 100, 250, 250, 999][i % 6]
         }));
         const sort = PRODUCT_SORTS['low-high'];
@@ -135,11 +142,13 @@ describe('keyset cursors', () => {
 });
 
 describe('product list sorts and filters', () => {
-    test('every sort ends with _id in its own direction', () => {
+    test('every sort ends with the id in its own direction', () => {
         for (const [key, sort] of Object.entries(PRODUCT_SORTS)) {
-            const spec = toMongoSort(sort);
-            assert.deepEqual(Object.keys(spec), [sort.field, '_id'], key);
-            assert.equal(spec._id, sort.direction, key);
+            const parts = productOrderBy(sort).map((part) => render(part).sql);
+            const dir = sort.direction === 1 ? 'asc' : 'desc';
+            assert.equal(parts.length, 2, key);
+            assert.match(parts[0], new RegExp(` ${dir}$`), key);
+            assert.equal(parts[1], `\`products\`.\`id\` ${dir}`, key);
         }
     });
 
@@ -155,23 +164,11 @@ describe('product list sorts and filters', () => {
         assert.equal(productSortKey(['newest']), null);
     });
 
-    test('stock range', () => {
-        assert.deepEqual(stockFilter({ maxStock: '0' }), { stock: { $lte: 0 } });
-        assert.deepEqual(stockFilter({ minStock: '1', maxStock: '10' }), { stock: { $gte: 1, $lte: 10 } });
-        for (const bad of ['-1', '1.5', 'x', '']) {
-            assert.deepEqual(stockFilter({ minStock: bad }), {}, bad);
-        }
-    });
-
-    test('combined filter', () => {
-        assert.deepEqual(productListFilter({
-            category: 'Protein,Snacks', minPrice: '10', maxPrice: 'abc', bestseller: 'true', minStock: '11'
-        }), {
-            category: { $in: ['Protein', 'Snacks'] },
-            price: { $gte: 10 },
-            bestseller: true,
-            stock: { $gte: 11 }
-        });
-        assert.deepEqual(productListFilter({}), {});
+    test('count cache keys differ with the condition and its values', () => {
+        const a = sqlAfter(products.price, products._id, 1, { sortKey: 'low-high', value: 1, id: ID });
+        const b = sqlAfter(products.price, products._id, 1, { sortKey: 'low-high', value: 2, id: ID });
+        assert.notEqual(filterKey(a), filterKey(b));
+        assert.equal(filterKey(a), filterKey(sqlAfter(products.price, products._id, 1, { sortKey: 'low-high', value: 1, id: ID })));
+        assert.equal(filterKey(undefined), '[]');
     });
 });

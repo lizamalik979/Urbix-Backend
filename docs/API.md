@@ -150,9 +150,7 @@ List endpoints accept `?page=` (from 1) and `?limit=`, and return:
 | --- | --- |
 | Every `/api/*` route and `POST /checkout` | 600 requests / 15 min per IP |
 | `/user/login`, `/user/admin` | 10 **failed** attempts / 15 min per account (per device for browsers that logged in before), and 200 attempts / 15 min per IP |
-| `/user/register` | 20 / hour per IP, and 15 wrong codes / 15 min per mobile number or email address (whichever received the code) |
-| `/user/otp/send` | 5 / hour per mobile number or email address, and 30 / hour per IP |
-| `/user/otp/login` | 15 wrong codes / 15 min per mobile number |
+| `/user/register` | 20 / hour per IP |
 | `/user/password/forgot` | 5 / hour per email, and 20 / hour per IP |
 | `/user/password/reset` | 20 / 15 min per IP |
 | `/user/2fa/verify-login`, `/2fa/setup`, `/2fa/disable`, `/2fa/regenerate-backup-codes` | 10 / 15 min per account |
@@ -476,50 +474,21 @@ Paths below are relative to `/api/v1` unless they start with a different root. "
 
 ### 3.1 Auth & accounts
 
-Sign-up takes two calls: send a 6-digit code, then submit the form with that code. The user chooses where the code goes, with `channel`:
-
-| `channel` | Code sent to | What it proves | Account gets |
-| --- | --- | --- | --- |
-| `"mobile"` (default) | `mobile`, by SMS | The mobile number | `mobile` set (can sign in with `/user/otp/login`), `emailVerified: false` |
-| `"email"` | `email`, by email | The email address | `emailVerified: true`; no login mobile (a `mobile` sent at sign-up is only stored as the contact `phone`) |
-
-Send the same `channel` to both calls. Leaving `channel` out means `"mobile"`, so older clients keep working.
-
-#### `POST /user/otp/send` — send a 6-digit code by SMS or email
-Public · see rate limits
-
-```json
-{ "channel": "mobile", "mobile": "9876543210", "purpose": "register", "email": "asha@example.com" }
-```
-
-```json
-{ "channel": "email", "email": "asha@example.com", "purpose": "register" }
-```
-
-- `purpose` is `"register"` (sign-up) or `"login"` (mobile sign-in). Email codes are only for `"register"`: `channel: "email"` with `"login"` returns **400**.
-- `channel: "mobile"`: `mobile` is required, and `email` too for `"register"`. `mobile` must be an Indian mobile number (`9876543210`, `+91 98765 43210` and `09876543210` all work).
-- `channel: "email"`: `email` is required; `mobile` is ignored.
-- **200** → `{ "channel": "mobile", "mobile": "+919876543210", "resendAfter": 30 }` or `{ "channel": "email", "email": "asha@example.com", "resendAfter": 30 }`. An SMS code lasts 5 minutes, an email code 10; each allows 5 tries.
-- **409** (register) the mobile number or email already has an account. **404** (login) no account uses the number.
-- **429** asked again within 30 seconds, or a rate limit. **503** SMS (or, in production, email) isn't configured on the server: offer the other channel.
+Sign-up is one call with email and password. (Emailed sign-up codes exist in the code but are switched off;
+mobile-number codes and mobile sign-in were removed.)
 
 #### `POST /user/register` — create a customer account
 Public · see rate limits
 
 ```json
-{ "channel": "mobile", "name": "Asha Rao", "email": "asha@example.com", "mobile": "9876543210", "password": "at-least-8-chars", "code": "123456" }
+{ "name": "Asha Rao", "email": "asha@example.com", "password": "At-least-8-chars", "mobile": "9876543210" }
 ```
 
-```json
-{ "channel": "email", "name": "Asha Rao", "email": "asha@example.com", "password": "at-least-8-chars", "code": "123456" }
-```
-
-- `name` 1–100 chars, `email` valid (stored lowercase), `password` 8–128 chars and `code` (the 6-digit code from `/user/otp/send` with `purpose: "register"` and the same `channel`) are always required.
-- `mobile` is required for `channel: "mobile"` and optional for `channel: "email"`, where it is only saved as the contact `phone`.
-- A code only verifies the channel it was sent on: an email code can't be used with `channel: "mobile"`, and the reverse.
+- `name` 1–100 chars, `email` valid (stored lowercase) and `password` 8–128 chars are required.
+- `mobile` is optional and only saved as the contact `phone`. It must be an Indian mobile number (`9876543210`, `+91 98765 43210` and `09876543210` all work).
 - **201** → `data`: storefront token (string).
-- **400** wrong or expired code (the message says how many tries are left), or `mobile` missing for `channel: "mobile"`.
-- **409** `"An account already uses this email address. Sign in instead."` (or the same for the mobile number), or the email is reserved.
+- **400** a validation error (the message names the field).
+- **409** `"An account already uses this email address. Sign in instead."`, or the email is reserved.
 
 #### `POST /user/login` — customer login
 Public · login limits
@@ -531,20 +500,6 @@ Public · login limits
 - **200** → `data`: storefront token (string), **or** `{ "requires2FA": true, "tempToken": "..." }` when 2FA is on (see [2FA login](#41-login-storefront-and-admin-panel-including-2fa)).
 - **401** `"Invalid email or password"`.
 - Admin accounts can also log in here and get a storefront token, but cart and checkout refuse them with `403`. See [Pitfalls](#6-pitfalls).
-
-#### `POST /user/otp/login` — customer login with a mobile number
-Public · see rate limits
-
-First call `POST /user/otp/send` with `{ "mobile": "...", "purpose": "login" }`, then:
-
-```json
-{ "mobile": "9876543210", "code": "123456" }
-```
-
-- **200** → same as `/user/login`: a storefront token, or the 2FA object when 2FA is on.
-- **400** wrong or expired code. **404** no account uses this number.
-
-A sign-in screen can take one field: if the user types an email, ask for the password and call `/user/login`; if they type a mobile number, send a code and call `/user/otp/login`.
 
 #### `POST /user/password/forgot` — email a password reset link
 Public · see rate limits
@@ -1452,7 +1407,7 @@ Get category names from `GET /category` for the category dropdown.
 | Cart | `POST /cart/get`, `POST /cart/update` |
 | Checkout | `GET /order/delivery`, `POST /order/checkout`, `POST /order/verifyRazorpay` |
 | Orders | `GET /order/userorders?page=` |
-| Login / sign-up | `POST /user/login`, `POST /user/otp/send`, `POST /user/otp/login`, `POST /user/register`, `POST /user/2fa/verify-login` |
+| Login / sign-up | `POST /user/login`, `POST /user/register`, `POST /user/2fa/verify-login` |
 | Forgot password | `POST /user/password/forgot`, `POST /user/password/reset` (page at `/reset-password?token=`) |
 | Profile / security | `GET /user/profile`, `PUT /user/profile`, `GET /user/2fa/status`, `POST /user/2fa/setup`, `/verify-setup`, `/disable`, `/regenerate-backup-codes` |
 | Logout | `POST /user/logout` |

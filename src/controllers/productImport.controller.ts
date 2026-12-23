@@ -3,9 +3,8 @@ import multer from 'multer';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { ApiError } from '../utils/ApiError.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
-import { templateCsv, productsToCsv, type ExportableProduct } from '../utils/productCsv.js';
-import { Product } from '../models/product.model.js';
-import { importProductsCsv, formatImportError } from '../services/productImport.js';
+import { templateCsv, productsToCsv } from '../utils/productCsv.js';
+import { importProductsCsv, formatImportError, loadExportableProducts } from '../services/productImport.js';
 
 const MAX_CSV_BYTES = 2 * 1024 * 1024;
 
@@ -85,11 +84,7 @@ export const downloadBulkTemplate = asyncHandler(async (req, res) => {
 export const exportProductsCsv = asyncHandler(async (req, res) => {
     const raw = typeof req.query.category === 'string' ? req.query.category : '';
     const categories = raw.split(',').map((c) => c.trim()).filter(Boolean).slice(0, 50);
-    const filter = categories.length > 0 ? { category: { $in: categories } } : {};
-    const products = await Product.find(filter)
-        .sort({ category: 1, name: 1, _id: 1 })
-        .collation({ locale: 'en', strength: 2 })
-        .lean<ExportableProduct[]>();
+    const products = await loadExportableProducts(categories);
     const { csv, exported, skipped } = productsToCsv(products);
     if (skipped.length > 0) console.warn(`[export] not exported (no CSV form): ${skipped.join(', ')}`);
 

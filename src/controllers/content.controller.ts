@@ -1,4 +1,8 @@
-import { SiteContent } from '../models/siteContent.model.js';
+import { eq, sql, type SQL } from 'drizzle-orm';
+import { db } from '../db/pool.js';
+import { newId } from '../db/ids.js';
+import { withTransaction } from '../db/tx.js';
+import { siteContent } from '../db/schema/catalog.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
 import { ApiError } from '../utils/ApiError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
@@ -109,10 +113,10 @@ const VALIDATORS: Record<string, (body: Record<string, unknown>) => Record<strin
  */
 export const getContent = asyncHandler(async (req, res) => {
     const key = String(req.params.key).toLowerCase();
-    const doc = await SiteContent.findOne({ key }).lean();
-    if (!doc) throw new ApiError(404, 'Content not found');
+    const [row] = await db.select({ data: siteContent.data }).from(siteContent).where(eq(siteContent.key, key)).limit(1);
+    if (!row) throw new ApiError(404, 'Content not found');
 
-    res.status(200).json(new ApiResponse(200, doc.data ?? {}, 'Content fetched successfully'));
+    res.status(200).json(new ApiResponse(200, row.data ?? {}, 'Content fetched successfully'));
 });
 
 /**
@@ -126,13 +130,29 @@ export const updateContent = asyncHandler(async (req, res) => {
     if (!isRecord(req.body)) throw new ApiError(400, 'Request body must be an object');
 
     const fields = validate(req.body);
-    const set = Object.fromEntries(Object.entries(fields).map(([field, value]) => [`data.${field}`, value]));
 
-    const doc = await SiteContent.findOneAndUpdate(
-        { key },
-        { $set: set },
-        { new: true, upsert: true, setDefaultsOnInsert: true }
-    ).lean();
+    // Only the fields sent are replaced (JSON_SET per field, as $set on data.<field> did), in one statement that
+    // also creates the block the first time. Field names come from the validator, never from the client.
+    const assignments: SQL[] = [];
+    for (const [field, value] of Object.entries(fields)) {
+        if (!/^[A-Za-z][A-Za-z0-9]*$/.test(field)) throw new Error(`Unexpected content field '${field}'`);
+        assignments.push(sql.raw(`'$.${field}'`), sql`JSON_EXTRACT(${JSON.stringify(value)}, '$')`);
+    }
+    const now = new Date();
 
-    res.status(200).json(new ApiResponse(200, doc?.data ?? {}, 'Content saved'));
+    const data = await withTransaction(async (tx) => {
+        await tx
+            .insert(siteContent)
+            .values({ _id: newId(), key, data: fields, createdAt: now, updatedAt: now })
+            .onDuplicateKeyUpdate({
+                set: {
+                    data: sql`JSON_SET(COALESCE(${siteContent.data}, '{}'), ${sql.join(assignments, sql`, `)})`,
+                    updatedAt: now
+                }
+            });
+        const [row] = await tx.select({ data: siteContent.data }).from(siteContent).where(eq(siteContent.key, key)).limit(1);
+        return row?.data;
+    });
+
+    res.status(200).json(new ApiResponse(200, data ?? {}, 'Content saved'));
 });

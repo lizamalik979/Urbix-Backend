@@ -1,12 +1,18 @@
 import {asyncHandler} from '../utils/asyncHandler.js'
 import {ApiError} from "../utils/ApiError.js"
 import {ApiResponse} from "../utils/ApiResponse.js"
-import validator from 'validator'
-import mongoose from 'mongoose'
-import { User, type UserDocument } from '../models/user.model.js'
 import jwt from 'jsonwebtoken'
-import type { AuthTokenPayload } from '../types/auth.js'
+import type { AuthTokenPayload, UserRole } from '../types/auth.js'
 import crypto from 'crypto'
+import { and, asc, count, desc, eq, isNull, lt, or, sql, type SQL } from 'drizzle-orm'
+import type { MySqlUpdateSetSource } from 'drizzle-orm/mysql-core'
+import { db } from '../db/pool.js'
+import { isValidId, newId } from '../db/ids.js'
+import { affectedRows, changedRows, withTransaction, type Executor, type Tx } from '../db/tx.js'
+import { isDuplicateKey } from '../db/errors.js'
+import { users, userBackupCodes, type UserRow } from '../db/schema/users.js'
+import { cartItems } from '../db/schema/commerce.js'
+import { containsPattern, loadSafeUser, safeUserColumns, safeUserDocuments } from '../repositories/users.js'
 import { blacklistToken, extractToken } from '../utils/tokenBlacklist.js'
 import {
     createTOTPSecret,
@@ -18,24 +24,44 @@ import {
 } from '../utils/totp.js'
 import { encryptSecret, decryptSecret, openSecret, isEncrypted, hashBackupCode, backupCodeMatches, isHashedCode } from '../utils/secretBox.js'
 import { invalidateAuthUser } from '../utils/authCache.js'
-import { escapeRegex, buildPagination, getPagination } from '../utils/validate.js'
+import { buildPagination, getPagination } from '../utils/validate.js'
 import { issueDeviceCookie } from '../utils/deviceCookie.js'
-import { normalizeIndianMobile, issueOtp, consumeOtp } from '../services/otp.js'
-import type { OtpChannel, OtpPurpose } from '../models/otp.model.js'
+import { issueOtp } from '../services/otp.js'
+import { normalizeIndianMobile } from '../utils/mobile.js'
+import type { OtpPurpose } from '../domain/otp.js'
 import {
     issuePasswordReset, consumePasswordReset, discardPasswordReset, passwordResetUrl, PASSWORD_RESET_TTL_MINUTES
 } from '../services/passwordReset.js'
 import { sendPasswordResetEmail } from '../utils/mailService.js'
+import { generateAdminJwtToken, generateJwtToken, hashPassword, isPasswordCorrect } from '../services/authTokens.js'
 
-const SAFE_USER_FIELDS = "-password -twoFactorSecret -twoFactorTempSecret -twoFactorBackupCodes -twoFactorLastStep -tokenVersion"
+/** The whole account row (hashes and secrets included: never send it as is). */
+const findUser = async (where: SQL, exec: Executor = db): Promise<UserRow | null> => {
+    const [row] = await exec.select().from(users).where(where).limit(1)
+    return row ?? null
+}
+
+const userExists = async (where: SQL): Promise<boolean> => {
+    const [row] = await db.select({ id: users._id }).from(users).where(where).limit(1)
+    return Boolean(row)
+}
+
+/** Replaces the account's 2FA backup codes (stored as keyed hashes, in list order). */
+const replaceBackupCodes = async (tx: Tx, userId: string, plainCodes: string[]): Promise<void> => {
+    await tx.delete(userBackupCodes).where(eq(userBackupCodes.userId, userId))
+    if (plainCodes.length === 0) return
+    await tx.insert(userBackupCodes).values(
+        plainCodes.map((c, position) => ({ userId, position, code: hashBackupCode(normalizeBackupCode(c)), used: false }))
+    )
+}
 
 // The env super-admin's email can't be registered by anyone else
 export const getSuperAdminEmail = () => (process.env.ADMIN_EMAIL || "admin@forever.com").trim().toLowerCase()
 
-const issue2FAPendingToken = (user: UserDocument, isAdmin: boolean): string => jwt.sign(
+const issue2FAPendingToken = (user: UserRow, isAdmin: boolean): string => jwt.sign(
     {
         id: user._id,
-        email: user.email,
+        email: user.email ?? undefined,
         role: user.role || 'user',
         purpose: '2fa_pending',
         isAdmin
@@ -48,12 +74,12 @@ const issue2FAPendingToken = (user: UserDocument, isAdmin: boolean): string => j
  * Read the user's TOTP secret. A legacy plaintext secret, or one encrypted with an older key, is
  * re-encrypted with the current key (matched on the old value, so a concurrent change is never overwritten).
  */
-const getTotpSecret = async (user: UserDocument): Promise<string> => {
+const getTotpSecret = async (user: UserRow): Promise<string> => {
     const stored = user.twoFactorSecret
     const { plain, stale } = openSecret(stored)
     if (stale && plain) {
         const upgraded = encryptSecret(plain)
-        await User.updateOne({ _id: user._id, twoFactorSecret: stored }, { $set: { twoFactorSecret: upgraded } })
+        await db.update(users).set({ twoFactorSecret: upgraded }).where(and(eq(users._id, user._id), eq(users.twoFactorSecret, stored)))
         user.twoFactorSecret = upgraded
     }
     return plain
@@ -64,15 +90,15 @@ const getTotpSecret = async (user: UserDocument): Promise<string> => {
  * accepted once, so a code seen in transit can't be replayed for another session. The step is recorded
  * atomically, so two concurrent requests with the same code can't both pass.
  */
-const consumeTotpCode = async (user: UserDocument, code: unknown): Promise<boolean> => {
+const consumeTotpCode = async (user: UserRow, code: unknown): Promise<boolean> => {
     const lastStep = typeof user.twoFactorLastStep === 'number' ? user.twoFactorLastStep : null
     const step = matchTOTPCode(code, await getTotpSecret(user), lastStep)
     if (step === null) return false
-    const spent = await User.updateOne(
-        { _id: user._id, $or: [{ twoFactorLastStep: null }, { twoFactorLastStep: { $lt: step } }] },
-        { $set: { twoFactorLastStep: step } }
-    )
-    return spent.modifiedCount === 1
+    const spent = await db
+        .update(users)
+        .set({ twoFactorLastStep: step })
+        .where(and(eq(users._id, user._id), or(isNull(users.twoFactorLastStep), lt(users.twoFactorLastStep, step))))
+    return changedRows(spent) === 1
 }
 
 const requireMobile = (input: unknown): string => {
@@ -84,7 +110,6 @@ const requireMobile = (input: unknown): string => {
 }
 
 const EMAIL_TAKEN = "An account already uses this email address. Sign in instead."
-const MOBILE_TAKEN = "An account already uses this mobile number. Sign in instead."
 
 /**
  * POST /register { name, email, password, mobile? }
@@ -99,16 +124,16 @@ const register = asyncHandler(async (req , res) => {
     if (email === getSuperAdminEmail()) {
         throw new ApiError(409, "This email address can't be used to register")
     }
-    if (await User.exists({ email })) {
+    if (await userExists(eq(users.email, email))) {
         throw new ApiError(409, EMAIL_TAKEN)
     }
 
-    let user
+    const user = { _id: newId(), name, email, phone, role: 'user' as const, tokenVersion: 0 }
     try {
-        user = await User.create({ name, email, phone, password })
+        await db.insert(users).values({ ...user, password: await hashPassword(password) })
     } catch (err) {
         // Unique index on email: someone registered the same one a moment ago
-        if ((err as { code?: number }).code === 11000) {
+        if (isDuplicateKey(err, 'uniq_users_email')) {
             throw new ApiError(409, EMAIL_TAKEN)
         }
         throw err
@@ -118,7 +143,7 @@ const register = asyncHandler(async (req , res) => {
     res
     .status(201)
     .json(
-        new ApiResponse(201, user.generateJwtToken(), "User Registered Successfully")
+        new ApiResponse(201, generateJwtToken(user), "User Registered Successfully")
     )
 
 })
@@ -129,7 +154,7 @@ const RESET_EMAIL_SENT = "If an account uses this email address, we've sent it a
 const forgotPassword = asyncHandler(async (req, res) => {
     const { email } = req.body
 
-    const user = await User.findOne({ email }).select('_id name email')
+    const [user] = await db.select({ _id: users._id, name: users.name, email: users.email }).from(users).where(eq(users.email, email)).limit(1)
     if (user?.email) {
         const token = await issuePasswordReset(user._id)
         try {
@@ -157,15 +182,15 @@ const forgotPassword = asyncHandler(async (req, res) => {
 const resetPassword = asyncHandler(async (req, res) => {
     const userId = await consumePasswordReset(req.body.token)
 
-    const user = await User.findById(userId)
-    if (!user) {
+    // A new password also bumps tokenVersion, so every existing session stops working
+    const updated = await db
+        .update(users)
+        .set({ password: await hashPassword(req.body.password), tokenVersion: sql`${users.tokenVersion} + 1` })
+        .where(eq(users._id, userId))
+    if (affectedRows(updated) !== 1) {
         throw new ApiError(400, "This reset link has expired or has already been used. Please request a new one.")
     }
-
-    // Hashed on save, which also bumps tokenVersion so every existing session stops working
-    user.password = req.body.password
-    await user.save()
-    invalidateAuthUser(user._id)
+    invalidateAuthUser(userId)
 
     res.status(200).json(
         new ApiResponse(200, {}, "Your password has been reset. Sign in with your new password.")
@@ -175,13 +200,13 @@ const resetPassword = asyncHandler(async (req, res) => {
 const login = asyncHandler(async(req , res) => {
     const { email, password } = req.body
 
-    const user = await User.findOne({ email })
+    const user = await findUser(eq(users.email, email))
 
     if(!user){
        throw new ApiError(401,"Invalid email or password")
     }
 
-    const passwordCheck = await user.isPasswordCorrect(password)
+    const passwordCheck = await isPasswordCorrect(password, user.password)
 
     if(!passwordCheck){
         throw new ApiError(401,"Invalid email or password")
@@ -201,7 +226,7 @@ const login = asyncHandler(async(req , res) => {
     }
 
     res.status(200).json(
-        new ApiResponse(200, user.generateJwtToken(), "User successfully login")
+        new ApiResponse(200, generateJwtToken(user), "User successfully login")
     )
 })
 
@@ -229,28 +254,39 @@ const adminLogin = asyncHandler(async (req, res) => {
         providedEmail === configuredEmail &&
         safeEqual(providedPassword, configuredPassword)
     ) {
-        let superAdminUser = await User.findOne({ email: configuredEmail });
-        if (!superAdminUser) {
-            superAdminUser = await User.create({
-                name: "Super Admin",
-                email: configuredEmail,
-                password: configuredPassword,
-                role: "admin"
-            });
-        } else if (superAdminUser.role !== 'admin') {
+        // Locked, so two first logins at once can't both create the account (the loser retries and finds it)
+        const { user: superAdminUser, reclaimed } = await withTransaction(async (tx) => {
+            const [existing] = await tx.select().from(users).where(eq(users.email, configuredEmail)).for('update');
+            if (!existing) {
+                const _id = newId();
+                await tx.insert(users).values({
+                    _id,
+                    name: "Super Admin",
+                    email: configuredEmail,
+                    password: await hashPassword(configuredPassword),
+                    role: "admin"
+                });
+                return { user: (await findUser(eq(users._id, _id), tx))!, reclaimed: false };
+            }
+            if (existing.role === 'admin') return { user: existing, reclaimed: false };
             // Someone registered the reserved email before the super admin first logged in. Knowing
             // ADMIN_PASSWORD proves ownership, so reclaim the account: make it admin, replace the password,
-            // remove the squatter's 2FA, and sign out every session they had (password change bumps tokenVersion).
-            console.warn(`[security] Reclaiming ${configuredEmail} from a non-admin account (${superAdminUser._id})`);
-            superAdminUser.role = 'admin';
-            superAdminUser.name = 'Super Admin';
-            superAdminUser.password = configuredPassword;
-            superAdminUser.twoFactorEnabled = false;
-            superAdminUser.twoFactorSecret = '';
-            superAdminUser.twoFactorTempSecret = '';
-            superAdminUser.set('twoFactorBackupCodes', []);
-            superAdminUser.cartData = {};
-            await superAdminUser.save();
+            // remove the squatter's 2FA and cart, and sign out every session they had (bumped tokenVersion).
+            await tx.update(users).set({
+                role: 'admin',
+                name: 'Super Admin',
+                password: await hashPassword(configuredPassword),
+                tokenVersion: sql`${users.tokenVersion} + 1`,
+                twoFactorEnabled: false,
+                twoFactorSecret: '',
+                twoFactorTempSecret: ''
+            }).where(eq(users._id, existing._id));
+            await tx.delete(userBackupCodes).where(eq(userBackupCodes.userId, existing._id));
+            await tx.delete(cartItems).where(eq(cartItems.userId, existing._id));
+            return { user: (await findUser(eq(users._id, existing._id), tx))!, reclaimed: true };
+        });
+        if (reclaimed) {
+            console.warn(`[security] Reclaimed ${configuredEmail} from a non-admin account (${superAdminUser._id})`);
             invalidateAuthUser(superAdminUser._id);
         }
         issueDeviceCookie(req, res, configuredEmail);
@@ -266,13 +302,13 @@ const adminLogin = asyncHandler(async (req, res) => {
         return res
             .status(200)
             .json(
-                new ApiResponse(200, superAdminUser.generateAdminJwtToken(), "Admin Login Successfully")
+                new ApiResponse(200, generateAdminJwtToken(superAdminUser), "Admin Login Successfully")
             );
 
     }
 
     // 2. Check registered admins in database
-    const user = await User.findOne({ email: providedEmail });
+    const user = await findUser(eq(users.email, providedEmail));
 
     if (!user) {
         throw new ApiError(401, "Invalid Admin Credentials");
@@ -282,7 +318,7 @@ const adminLogin = asyncHandler(async (req, res) => {
         throw new ApiError(403, "Access denied: Account is not registered as an admin");
     }
 
-    const isMatch = await user.isPasswordCorrect(providedPassword);
+    const isMatch = await isPasswordCorrect(providedPassword, user.password);
     if (!isMatch) {
         throw new ApiError(401, "Invalid Admin Credentials");
     }
@@ -299,7 +335,7 @@ const adminLogin = asyncHandler(async (req, res) => {
     return res
         .status(200)
         .json(
-            new ApiResponse(200, user.generateAdminJwtToken(), "Admin Login Successfully")
+            new ApiResponse(200, generateAdminJwtToken(user), "Admin Login Successfully")
         );
 
 });
@@ -322,7 +358,7 @@ const logout = asyncHandler(async (req, res) => {
 // ==========================================
 
 const setup2FA = asyncHandler(async (req, res) => {
-    const user = await User.findById(req.user!.id);
+    const user = await findUser(eq(users._id, req.user!.id));
     if (!user) {
         throw new ApiError(404, "User not found");
     }
@@ -334,7 +370,7 @@ const setup2FA = asyncHandler(async (req, res) => {
         if (code?.trim()) {
             verified = await consumeTotpCode(user, code);
         } else if (password?.trim()) {
-            verified = await user.isPasswordCorrect(password);
+            verified = await isPasswordCorrect(password, user.password);
         }
         if (!verified) {
             throw new ApiError(400, "Two-factor authentication is already enabled. Confirm with your current code or password to replace it.");
@@ -346,8 +382,7 @@ const setup2FA = asyncHandler(async (req, res) => {
     const otpauthUri = createTOTPUri(user.email || user.mobile || String(user._id), secret, appName);
     const qrCodeDataUrl = await createQRCodeDataURL(otpauthUri);
 
-    user.twoFactorTempSecret = encryptSecret(secret);
-    await user.save();
+    await db.update(users).set({ twoFactorTempSecret: encryptSecret(secret) }).where(eq(users._id, user._id));
 
     return res.status(200).json(
         new ApiResponse(
@@ -369,7 +404,7 @@ const verifySetup2FA = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Verification code is required");
     }
 
-    const user = await User.findById(req.user!.id);
+    const user = await findUser(eq(users._id, req.user!.id));
     if (!user) {
         throw new ApiError(404, "User not found");
     }
@@ -385,13 +420,21 @@ const verifySetup2FA = asyncHandler(async (req, res) => {
 
     // Backup codes are shown once and stored only as keyed hashes
     const plainBackupCodes = generateBackupCodes(8);
-    user.set('twoFactorBackupCodes', plainBackupCodes.map((c) => ({ code: hashBackupCode(normalizeBackupCode(c)), used: false })));
-    user.twoFactorSecret = isEncrypted(user.twoFactorTempSecret) ? user.twoFactorTempSecret : encryptSecret(user.twoFactorTempSecret);
-    user.twoFactorTempSecret = "";
-    user.twoFactorEnabled = true;
-    // The code just used can't then be replayed at login
-    user.twoFactorLastStep = step;
-    await user.save();
+    const tempSecret = user.twoFactorTempSecret;
+    await withTransaction(async (tx) => {
+        // Only the setup this code was checked against (a restarted setup has a new secret)
+        const enabled = await tx.update(users).set({
+            twoFactorSecret: isEncrypted(tempSecret) ? tempSecret : encryptSecret(tempSecret),
+            twoFactorTempSecret: "",
+            twoFactorEnabled: true,
+            // The code just used can't then be replayed at login
+            twoFactorLastStep: step
+        }).where(and(eq(users._id, user._id), eq(users.twoFactorTempSecret, tempSecret)));
+        if (affectedRows(enabled) !== 1) {
+            throw new ApiError(400, "2FA setup has not been initiated. Please start setup first.");
+        }
+        await replaceBackupCodes(tx, user._id, plainBackupCodes);
+    });
 
     return res.status(200).json(
         new ApiResponse(
@@ -408,7 +451,7 @@ const verifySetup2FA = asyncHandler(async (req, res) => {
 const disable2FA = asyncHandler(async (req, res) => {
     const { password, code } = req.body;
 
-    const user = await User.findById(req.user!.id);
+    const user = await findUser(eq(users._id, req.user!.id));
     if (!user) {
         throw new ApiError(404, "User not found");
     }
@@ -423,7 +466,7 @@ const disable2FA = asyncHandler(async (req, res) => {
     }
 
     if (password?.trim()) {
-        const isMatch = await user.isPasswordCorrect(password);
+        const isMatch = await isPasswordCorrect(password, user.password);
         if (!isMatch) {
             throw new ApiError(401, "Incorrect password");
         }
@@ -434,11 +477,10 @@ const disable2FA = asyncHandler(async (req, res) => {
         }
     }
 
-    user.twoFactorEnabled = false;
-    user.twoFactorSecret = "";
-    user.twoFactorTempSecret = "";
-    user.set('twoFactorBackupCodes', []);
-    await user.save();
+    await withTransaction(async (tx) => {
+        await tx.update(users).set({ twoFactorEnabled: false, twoFactorSecret: "", twoFactorTempSecret: "" }).where(eq(users._id, user._id));
+        await replaceBackupCodes(tx, user._id, []);
+    });
 
     return res.status(200).json(
         new ApiResponse(200, { twoFactorEnabled: false }, "Two-Factor Authentication disabled successfully")
@@ -446,12 +488,16 @@ const disable2FA = asyncHandler(async (req, res) => {
 });
 
 const get2FAStatus = asyncHandler(async (req, res) => {
-    const user = await User.findById(req.user!.id);
+    const user = await findUser(eq(users._id, req.user!.id));
     if (!user) {
         throw new ApiError(404, "User not found");
     }
 
-    const remainingBackupCodes = (user.twoFactorBackupCodes || []).filter((c) => !c.used).length;
+    const [{ remaining }] = await db
+        .select({ remaining: count() })
+        .from(userBackupCodes)
+        .where(and(eq(userBackupCodes.userId, user._id), eq(userBackupCodes.used, false)));
+    const remainingBackupCodes = Number(remaining);
 
     return res.status(200).json(
         new ApiResponse(
@@ -462,10 +508,10 @@ const get2FAStatus = asyncHandler(async (req, res) => {
                 user: {
                     id: user._id,
                     name: user.name,
-                    email: user.email,
+                    email: user.email ?? undefined,
                     role: user.role,
                     phone: user.phone,
-                    mobile: user.mobile
+                    mobile: user.mobile ?? undefined
                 }
             },
             "2FA status fetched successfully"
@@ -476,7 +522,7 @@ const get2FAStatus = asyncHandler(async (req, res) => {
 const regenerateBackupCodes = asyncHandler(async (req, res) => {
     const { code, password } = req.body;
 
-    const user = await User.findById(req.user!.id);
+    const user = await findUser(eq(users._id, req.user!.id));
     if (!user) {
         throw new ApiError(404, "User not found");
     }
@@ -489,7 +535,7 @@ const regenerateBackupCodes = asyncHandler(async (req, res) => {
     if (code?.trim()) {
         verified = await consumeTotpCode(user, code);
     } else if (password?.trim()) {
-        verified = await user.isPasswordCorrect(password);
+        verified = await isPasswordCorrect(password, user.password);
     }
 
     if (!verified) {
@@ -497,8 +543,7 @@ const regenerateBackupCodes = asyncHandler(async (req, res) => {
     }
 
     const newCodes = generateBackupCodes(8);
-    user.set('twoFactorBackupCodes', newCodes.map((c) => ({ code: hashBackupCode(normalizeBackupCode(c)), used: false })));
-    await user.save();
+    await withTransaction((tx) => replaceBackupCodes(tx, user._id, newCodes));
 
     return res.status(200).json(
         new ApiResponse(
@@ -535,7 +580,7 @@ const verify2FALogin = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invalid token purpose for 2FA verification");
     }
 
-    const user = await User.findById(decoded.id);
+    const user = isValidId(decoded.id) ? await findUser(eq(users._id, decoded.id.toLowerCase())) : null;
     if (!user) {
         throw new ApiError(404, "User not found");
     }
@@ -546,32 +591,35 @@ const verify2FALogin = asyncHandler(async (req, res) => {
 
     if (isBackupCode) {
         const inputNorm = normalizeBackupCode(code);
-        const codes = user.twoFactorBackupCodes || [];
-        const matchIdx = codes.findIndex(
-            (c) => !c.used && backupCodeMatches(inputNorm, c.code, normalizeBackupCode)
+        const codes = await db
+            .select()
+            .from(userBackupCodes)
+            .where(eq(userBackupCodes.userId, user._id))
+            .orderBy(asc(userBackupCodes.position));
+        const entry = codes.find(
+            (c) => !c.used && backupCodeMatches(inputNorm, c.code ?? undefined, normalizeBackupCode)
         );
 
-        if (matchIdx === -1) {
+        if (!entry) {
             throw new ApiError(400, "Invalid or already used backup code");
         }
 
         // Mark used atomically so the same code can't be spent twice concurrently
-        const entry = codes[matchIdx];
-        const spent = await User.updateOne(
-            { _id: user._id, twoFactorBackupCodes: { $elemMatch: { _id: entry._id, used: false } } },
-            { $set: { 'twoFactorBackupCodes.$.used': true } }
-        );
-        if (spent.modifiedCount !== 1) {
+        const spent = await db
+            .update(userBackupCodes)
+            .set({ used: true })
+            .where(and(eq(userBackupCodes._id, entry._id), eq(userBackupCodes.userId, user._id), eq(userBackupCodes.used, false)));
+        if (changedRows(spent) !== 1) {
             throw new ApiError(400, "Invalid or already used backup code");
         }
-        // Upgrade any legacy plaintext codes to hashes
-        if (codes.some((c) => !isHashedCode(c.code))) {
-            const upgraded = codes.map((c, i) => ({
-                _id: c._id,
-                code: isHashedCode(c.code) ? c.code : hashBackupCode(normalizeBackupCode(c.code)),
-                used: i === matchIdx ? true : c.used
-            }));
-            await User.updateOne({ _id: user._id }, { $set: { twoFactorBackupCodes: upgraded } });
+        // Upgrade any legacy plaintext codes to hashes (each only if it is still the value read)
+        for (const c of codes) {
+            if (c.code && !isHashedCode(c.code)) {
+                await db
+                    .update(userBackupCodes)
+                    .set({ code: hashBackupCode(normalizeBackupCode(c.code)) })
+                    .where(and(eq(userBackupCodes._id, c._id), eq(userBackupCodes.code, c.code)));
+            }
         }
     } else {
         const isValid = await consumeTotpCode(user, code);
@@ -583,11 +631,11 @@ const verify2FALogin = asyncHandler(async (req, res) => {
     // Issue the real session token (admin-panel tokens only for admin accounts)
     if (decoded.isAdmin && user.role === 'admin') {
         return res.status(200).json(
-            new ApiResponse(200, user.generateAdminJwtToken(), "Admin Login Successfully")
+            new ApiResponse(200, generateAdminJwtToken(user), "Admin Login Successfully")
         );
     }
     return res.status(200).json(
-        new ApiResponse(200, user.generateJwtToken(), "User successfully login")
+        new ApiResponse(200, generateJwtToken(user), "User successfully login")
     );
 });
 
@@ -595,23 +643,27 @@ const verify2FALogin = asyncHandler(async (req, res) => {
 // 3-Tier ACL: Users & Profiles Management
 // ==========================================
 
+/** The id the route acts on, as stored (lowercase), or a 400. */
+const requireUserId = (value: unknown): string => {
+    if (!isValidId(value)) {
+        throw new ApiError(400, "Valid User ID is required");
+    }
+    return value.toLowerCase();
+};
+
 /**
  * Get User Profile
  * Access: Admin (Any user), User (Own profile only)
  */
 const getUserProfile = asyncHandler(async (req, res) => {
-    const targetUserId = req.params.id || req.query.id || req.user?.id;
-
-    if (!targetUserId || !mongoose.isValidObjectId(targetUserId)) {
-        throw new ApiError(400, "Valid User ID is required");
-    }
+    const targetUserId = requireUserId(req.params.id || req.query.id || req.user?.id);
 
     // ABAC / Ownership: Non-admins can only view their own profile
-    if (req.user?.role !== 'admin' && targetUserId.toString() !== req.user?.id?.toString()) {
+    if (req.user?.role !== 'admin' && targetUserId !== req.user?.id?.toString()) {
         throw new ApiError(403, "Access denied: You can only view your own profile");
     }
 
-    const user = await User.findById(targetUserId).select(SAFE_USER_FIELDS);
+    const user = await loadSafeUser(db, targetUserId);
 
     if (!user) {
         throw new ApiError(404, "User not found");
@@ -627,50 +679,49 @@ const getUserProfile = asyncHandler(async (req, res) => {
  * Access: Admin (Any user), User (Own profile only)
  */
 const updateUserProfile = asyncHandler(async (req, res) => {
-    const targetUserId = req.params.id || req.body.userId || req.body.id || req.user?.id;
-
-    if (!targetUserId || !mongoose.isValidObjectId(targetUserId)) {
-        throw new ApiError(400, "Valid User ID is required");
-    }
+    const targetUserId = requireUserId(req.params.id || req.body.userId || req.body.id || req.user?.id);
 
     // ABAC / Ownership: Non-admins can only update their own profile
-    if (req.user?.role !== 'admin' && targetUserId.toString() !== req.user?.id?.toString()) {
+    if (req.user?.role !== 'admin' && targetUserId !== req.user?.id?.toString()) {
         throw new ApiError(403, "Access denied: You can only modify your own profile");
     }
 
-    const user = await User.findById(targetUserId);
-    if (!user) {
-        throw new ApiError(404, "User not found");
-    }
-
-    const { name, phone, role } = req.body;
+    const { name, phone, role } = req.body as { name?: string; phone?: string; role?: UserRole };
     const isAdmin = req.user?.role === 'admin';
 
-    if (name) user.name = name;
-    if (phone !== undefined) user.phone = phone;
-
-    // Role changes are restricted to admins; the env super admin always stays admin
-    let roleChanged = false;
-    if (role && isAdmin && role !== user.role) {
-        if (user.email === getSuperAdminEmail() && role !== 'admin') {
-            throw new ApiError(403, "The primary Super Admin account must stay an admin");
+    // The role checks read the current row, so it is locked until the change is written
+    await withTransaction(async (tx) => {
+        const [user] = await tx
+            .select({ _id: users._id, email: users.email, role: users.role })
+            .from(users)
+            .where(eq(users._id, targetUserId))
+            .for('update');
+        if (!user) {
+            throw new ApiError(404, "User not found");
         }
-        if (String(user._id) === String(req.user!.id) && role !== 'admin') {
-            throw new ApiError(400, "You can't remove your own admin role");
+
+        const changes: MySqlUpdateSetSource<typeof users> = { updatedAt: new Date() };
+        if (name) changes.name = name;
+        if (phone !== undefined) changes.phone = phone;
+
+        // Role changes are restricted to admins; the env super admin always stays admin
+        if (role && isAdmin && role !== user.role) {
+            if (user.email === getSuperAdminEmail() && role !== 'admin') {
+                throw new ApiError(403, "The primary Super Admin account must stay an admin");
+            }
+            if (user._id === req.user!.id && role !== 'admin') {
+                throw new ApiError(400, "You can't remove your own admin role");
+            }
+            changes.role = role;
+            // Existing tokens were issued for the old role: sign the user out everywhere
+            changes.tokenVersion = sql`${users.tokenVersion} + 1`;
         }
-        user.role = role;
-        roleChanged = true;
-    }
 
-    if (roleChanged) {
-        // Existing tokens were issued for the old role: sign the user out everywhere
-        user.tokenVersion = (user.tokenVersion || 0) + 1;
-    }
+        await tx.update(users).set(changes).where(eq(users._id, user._id));
+    });
+    invalidateAuthUser(targetUserId);
 
-    await user.save();
-    invalidateAuthUser(user._id);
-
-    const sanitizedUser = await User.findById(user._id).select(SAFE_USER_FIELDS);
+    const sanitizedUser = await loadSafeUser(db, targetUserId);
 
     res.status(200).json(
         new ApiResponse(200, sanitizedUser, "User profile updated successfully")
@@ -684,50 +735,49 @@ const updateUserProfile = asyncHandler(async (req, res) => {
 const getAllUsers = asyncHandler(async (req, res) => {
     const { role, search } = req.query as { role?: string; search?: string };
     const { page, limit, skip } = getPagination(req.query, { defaultLimit: 20, maxLimit: 100 });
-    // Admin search is a regex scan; deep offsets make it worse, so numbered pages stop at 5,000 accounts
+    // Admin search is a LIKE scan; deep offsets make it worse, so numbered pages stop at 5,000 accounts
     const maxPage = Math.max(1, Math.floor(5000 / limit));
     if (page > maxPage) throw new ApiError(400, `page can be at most ${maxPage} with limit=${limit}`);
 
     // The search applies to the list and to the role counts; the role tab only to the list
-    const searchFilter: { $or?: Record<string, unknown>[] } = {};
+    // (name and email compare case-insensitively, like the old /i regex)
     const cleanSearch = String(search || '').trim().slice(0, 100);
-    if (cleanSearch) {
-        const pattern = escapeRegex(cleanSearch);
-        searchFilter.$or = [
-            { name: { $regex: pattern, $options: "i" } },
-            { email: { $regex: pattern, $options: "i" } }
-        ];
-    }
-    const filter: Record<string, unknown> = { ...searchFilter };
-    if (role && ['user', 'admin'].includes(role)) {
-        filter.role = role;
-    }
+    const searchFilter = cleanSearch
+        ? or(sql`${users.name} LIKE ${containsPattern(cleanSearch)}`, sql`${users.email} LIKE ${containsPattern(cleanSearch)}`)
+        : undefined;
+    const roleFilter = typeof role === 'string' && ['user', 'admin'].includes(role) ? (role as 'user' | 'admin') : undefined;
+    const filter = and(searchFilter, roleFilter ? eq(users.role, roleFilter) : undefined);
 
-    const [users, roleRows] = await Promise.all([
-        User.find(filter)
-            .select(SAFE_USER_FIELDS + " -cartData")
-            .sort({ createdAt: -1, _id: -1 })
-            .skip(skip)
-            .limit(limit),
-        User.aggregate<{ _id: string | null; count: number }>([
-            { $match: searchFilter },
-            { $group: { _id: '$role', count: { $sum: 1 } } }
-        ])
+    const [rows, roleRows] = await Promise.all([
+        db
+            .select(safeUserColumns)
+            .from(users)
+            .where(filter)
+            .orderBy(desc(users.createdAt), desc(users._id))
+            .limit(limit)
+            .offset(skip),
+        db
+            .select({ role: users.role, count: count() })
+            .from(users)
+            .where(searchFilter)
+            .groupBy(users.role)
     ]);
+    const list = await safeUserDocuments(db, rows, { withCart: false });
 
     // Exact role values, so each count equals the total of the tab it labels
     const counts = { all: 0, user: 0, admin: 0 };
     for (const row of roleRows) {
-        counts.all += row.count;
-        if (row._id === 'admin' || row._id === 'user') counts[row._id] += row.count;
+        const n = Number(row.count);
+        counts.all += n;
+        if (row.role === 'admin' || row.role === 'user') counts[row.role] += n;
     }
-    const total = filter.role ? counts[filter.role as 'user' | 'admin'] : counts.all;
+    const total = roleFilter ? counts[roleFilter] : counts.all;
     const pagination = buildPagination(total, page, limit);
 
     res.status(200).json(
         new ApiResponse(
             200,
-            { users, total, totalPages: pagination.totalPages, currentPage: page, pageSize: limit, counts },
+            { users: list, total, totalPages: pagination.totalPages, currentPage: page, pageSize: limit, counts },
             "Users fetched successfully",
             { ...pagination, maxPage }
         )
@@ -745,20 +795,21 @@ const createUser = asyncHandler(async (req, res) => {
         throw new ApiError(409, "This email is reserved for the Super Admin login");
     }
 
-    const existingUser = await User.findOne({ email });
-    if (existingUser) {
+    if (await userExists(eq(users.email, email))) {
         throw new ApiError(409, "User with this email already exists");
     }
 
-    const newUser = await User.create({
-        name,
-        email,
-        password,
-        role,
-        phone
-    });
+    const _id = newId();
+    try {
+        await db.insert(users).values({ _id, name, email, password: await hashPassword(password), role, phone });
+    } catch (err) {
+        if (isDuplicateKey(err, 'uniq_users_email')) {
+            throw new ApiError(409, "User with this email already exists");
+        }
+        throw err;
+    }
 
-    const sanitizedUser = await User.findById(newUser._id).select(SAFE_USER_FIELDS);
+    const sanitizedUser = await loadSafeUser(db, _id);
 
     res.status(201).json(
         new ApiResponse(201, sanitizedUser, `User created successfully with role '${role}'`)
@@ -768,20 +819,19 @@ const createUser = asyncHandler(async (req, res) => {
 /**
  * Delete User (Admin CRUD: Delete)
  * Access: Admin Only
+ *
+ * The address book, wishlist, backup codes and cart go with the account (foreign keys); orders, reviews and
+ * any pending reset link stay, as they did with MongoDB.
  */
 const deleteUser = asyncHandler(async (req, res) => {
-    const targetUserId = req.params.id || req.body.userId || req.body.id;
-
-    if (!targetUserId || !mongoose.isValidObjectId(targetUserId)) {
-        throw new ApiError(400, "Valid User ID is required");
-    }
+    const targetUserId = requireUserId(req.params.id || req.body.userId || req.body.id);
 
     // Prevent self-deletion
-    if (targetUserId.toString() === req.user?.id?.toString()) {
+    if (targetUserId === req.user?.id?.toString()) {
         throw new ApiError(400, "Security restriction: Admins cannot delete their own account");
     }
 
-    const userToDelete = await User.findById(targetUserId);
+    const [userToDelete] = await db.select({ _id: users._id, email: users.email }).from(users).where(eq(users._id, targetUserId)).limit(1);
     if (!userToDelete) {
         throw new ApiError(404, "User not found");
     }
@@ -791,7 +841,7 @@ const deleteUser = asyncHandler(async (req, res) => {
         throw new ApiError(403, "Protected account: Cannot delete the Primary Super Admin account");
     }
 
-    await User.findByIdAndDelete(targetUserId);
+    await db.delete(users).where(eq(users._id, targetUserId));
     // Their tokens stop working immediately on this instance (and within seconds elsewhere)
     invalidateAuthUser(targetUserId);
 
@@ -800,89 +850,29 @@ const deleteUser = asyncHandler(async (req, res) => {
     );
 });
 
-// ---------- One-time codes (OTP) by SMS or email ----------
-// Not routed for now (see routes/user.routes.ts): sign-up and login use plain email + password.
+// ---------- Sign-up codes (OTP) by email ----------
+// Not routed for now (see routes/user.routes.ts): sign-up uses plain email + password.
 
 /**
- * POST /otp/send { purpose: 'login' | 'register', channel?: 'mobile' | 'email', mobile?, email? }
- * - channel 'mobile' (default): texts a code to `mobile`. `email` is also required for 'register'.
- * - channel 'email': emails a code to `email`. Only for 'register' (sign-in by email uses the password).
+ * POST /otp/send { email, purpose?: 'register' }
+ * Emails a 6-digit code to `email` to verify it before the account is created.
  */
 const sendOtp = asyncHandler(async (req, res) => {
     const purpose = req.body.purpose as OtpPurpose
-    const channel = req.body.channel as OtpChannel
-    const email = req.body.email as string | undefined
+    const email = req.body.email as string
 
-    if (channel === 'email') {
-        if (purpose !== 'register') {
-            throw new ApiError(400, "Email codes are only used to create an account. Sign in with your password or mobile number.")
-        }
-        if (!email) {
-            throw new ApiError(400, "email is required")
-        }
-        // Check before emailing, so nobody waits for a code that can't be used
-        if (email === getSuperAdminEmail() || await User.exists({ email })) {
-            throw new ApiError(409, EMAIL_TAKEN)
-        }
-        const resendAfter = await issueOtp('email', email, purpose)
-        return res.status(200).json(
-            new ApiResponse(200, { channel, email, resendAfter }, "Verification code sent")
-        )
+    // Check before emailing, so nobody waits for a code that can't be used
+    if (email === getSuperAdminEmail() || await userExists(eq(users.email, email))) {
+        throw new ApiError(409, EMAIL_TAKEN)
     }
-
-    const mobile = requireMobile(req.body.mobile)
-
-    // Check before texting, so nobody waits for a code that can't be used
-    // (the same disclosure /register already makes for emails)
-    if (purpose === 'login' && !(await User.exists({ mobile }))) {
-        throw new ApiError(404, "No account uses this mobile number. Create an account first.")
-    }
-    if (purpose === 'register') {
-        if (!email) {
-            throw new ApiError(400, "email is required")
-        }
-        if (await User.exists({ mobile })) {
-            throw new ApiError(409, MOBILE_TAKEN)
-        }
-        if (email === getSuperAdminEmail() || await User.exists({ email })) {
-            throw new ApiError(409, EMAIL_TAKEN)
-        }
-    }
-
-    const resendAfter = await issueOtp('mobile', mobile, purpose)
+    const resendAfter = await issueOtp(email, purpose)
     res.status(200).json(
-        new ApiResponse(200, { channel, mobile, resendAfter }, "Verification code sent")
-    )
-})
-
-/** POST /otp/login { mobile, code } — same response shape as /login */
-const loginWithOtp = asyncHandler(async (req, res) => {
-    const mobile = requireMobile(req.body.mobile)
-    await consumeOtp('mobile', mobile, 'login', req.body.code)
-
-    const user = await User.findOne({ mobile })
-    if (!user) {
-        throw new ApiError(404, "No account uses this mobile number. Create an account first.")
-    }
-
-    if (user.twoFactorEnabled) {
-        return res.status(200).json(
-            new ApiResponse(
-                200,
-                { requires2FA: true, tempToken: issue2FAPendingToken(user, false) },
-                "Two-factor authentication code required"
-            )
-        );
-    }
-
-    res.status(200).json(
-        new ApiResponse(200, user.generateJwtToken(), "User successfully login")
+        new ApiResponse(200, { email, resendAfter }, "Verification code sent")
     )
 })
 
 export {
     sendOtp,
-    loginWithOtp,
     register,
     forgotPassword,
     resetPassword,
