@@ -1209,6 +1209,17 @@ Only customers with a **paid or delivered, non-cancelled order** for the product
 Public. Query `page`, `limit`.
 **200** → `{ "reviews": Review[], "stats": RatingStats }` (approved reviews only, newest first) plus `pagination`.
 
+#### `GET /review/featured` — top reviews across all products
+Public. Query `limit` (default 10, max 20). Used by the homepage's "What Our Customers Say".
+**200** → approved 4 and 5 star reviews only, highest rated first, then newest. `stats` covers every approved review, whatever its rating. Seeded dummy shoppers' reviews are included. Names are shortened ("Priya S.").
+
+```json
+{
+  "reviews": [{ "_id": "<id>", "userName": "Priya S.", "rating": 5, "title": "Lovely", "comment": "…", "verifiedPurchase": true, "createdAt": "…", "product": { "_id": "<id>", "name": "Masala Chai", "image": "https://… | null" } }],
+  "stats": { "totalReviews": 33, "averageRating": 4.6 }
+}
+```
+
 #### `GET /review/my-review/:productId`
 Logged in. **200** → `{ "review": Review | null, "canReview": boolean }`. The review is returned even while it is pending, so you can show "Awaiting approval". `canReview` is true when the user has a qualifying purchase.
 
