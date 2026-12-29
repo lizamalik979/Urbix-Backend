@@ -1,10 +1,10 @@
 import crypto from 'crypto';
-import { and, count, desc, eq, gt, like, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, count, desc, eq, gt, gte, like, ne, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/pool.js';
 import { asId, newId } from '../db/ids.js';
 import { withTransaction, affectedRows, type Executor, type Tx } from '../db/tx.js';
 import { reviews, type ReviewRow } from '../db/schema/catalog.js';
-import { products } from '../db/schema/products.js';
+import { products, type ProductImage } from '../db/schema/products.js';
 import { orders, orderItems } from '../db/schema/commerce.js';
 import { users } from '../db/schema/users.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
@@ -345,6 +345,71 @@ export const getProductReviews = asyncHandler(async (req, res) => {
             "Product reviews fetched successfully",
             buildPagination(totalReviews, page, limit)
         )
+    );
+});
+
+/** Lowest rating the homepage features. */
+const FEATURED_MIN_RATING = 4;
+
+/** "Priya Sharma" → "Priya S.": enough for the homepage without publishing the shopper's full name. */
+const shortName = (name: string): string => {
+    const parts = name.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return 'Customer';
+    return parts.length === 1 ? parts[0] : `${parts[0]} ${[...parts[parts.length - 1]][0].toUpperCase()}.`;
+};
+
+/** The first image's URL. Older products store images as `{ src }` objects instead of plain URLs. */
+const firstImageUrl = (images: ProductImage[] | null): string | null => {
+    const first = images?.[0];
+    const url = typeof first === 'string' ? first : first?.src;
+    return typeof url === 'string' && url ? url : null;
+};
+
+/**
+ * The best approved reviews across all products (4 and 5 stars, highest rated first, then newest) for the homepage,
+ * with the overall rating, which counts every approved review, low ones included.
+ * Access: Public. Reviews of deleted products are left out of both the list and the stats (a card links to its product).
+ */
+export const getFeaturedReviews = asyncHandler(async (req, res) => {
+    const { limit } = getPagination(req.query, { defaultLimit: 10, maxLimit: 20 });
+    const approved = isApprovedReview();
+
+    const [rows, [stats]] = await Promise.all([
+        db.select({
+            _id: reviews._id,
+            userName: reviews.userName,
+            rating: reviews.rating,
+            title: reviews.title,
+            comment: reviews.comment,
+            verifiedPurchase: reviews.verifiedPurchase,
+            createdAt: reviews.createdAt,
+            productId: products._id,
+            productName: products.name,
+            productImage: products.image
+        })
+            .from(reviews)
+            .innerJoin(products, eq(products._id, reviews.productId))
+            .where(and(approved, gte(reviews.rating, FEATURED_MIN_RATING)))
+            .orderBy(desc(reviews.rating), desc(reviews.createdAt), desc(reviews._id))
+            .limit(limit),
+        db.select({
+            totalReviews: count(),
+            average: sql<number>`COALESCE(AVG(${reviews.rating}), 0)`.mapWith(Number)
+        })
+            .from(reviews)
+            .innerJoin(products, eq(products._id, reviews.productId))
+            .where(approved)
+    ]);
+
+    res.status(200).json(
+        new ApiResponse(200, {
+            reviews: rows.map(({ productId, productName, productImage, userName, ...review }) => ({
+                ...review,
+                userName: shortName(userName),
+                product: { _id: productId, name: productName, image: firstImageUrl(productImage) }
+            })),
+            stats: { totalReviews: stats.totalReviews, averageRating: Math.round(stats.average * 10) / 10 }
+        }, "Featured reviews fetched successfully")
     );
 });
 

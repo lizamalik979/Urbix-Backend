@@ -381,3 +381,37 @@ test('parallel approvals and submissions keep the rating and the one-review-per-
     assert.equal(mine.length, 1);
     assert.deepEqual(await productRating(productId), { count: 5, average: 3 });
 });
+
+test('featured: approved 4-5 star reviews of every product, best then newest first, without pending ones or private fields', opts, async () => {
+    await testDb.truncate('reviews');
+    const [tea, rice] = [await insertProduct('Tea'), await insertProduct('Rice')];
+    const add = (productId: string, userId: string, values: Partial<typeof reviews.$inferInsert>) =>
+        db.insert(reviews).values({ productId, userId, userName: 'Asha', rating: 5, comment: 'Good', status: 'approved', isApproved: true, ...values });
+    const [a, b, c, d, e] = [await createTestUser(), await createTestUser(), await createTestUser(), await createTestUser(), await createTestUser()];
+    await add(tea, a.row._id, { userName: 'Priya Devi Sharma', comment: 'Older', createdAt: new Date('2026-01-01') });
+    await add(rice, b.row._id, { rating: 4, comment: 'Four stars', createdAt: new Date('2026-03-01') });
+    await add(rice, d.row._id, { comment: 'Newer', createdAt: new Date('2026-02-01') });
+    await add(rice, e.row._id, { rating: 3, comment: 'Three stars' }); // not featured, but counted in the stats
+    await add(tea, c.row._id, { status: 'pending', isApproved: false });
+    await add(newId(), a.row._id, { rating: 1 }); // its product no longer exists
+
+    const res = await api.get('/api/v1/review/featured');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.data.stats, { totalReviews: 4, averageRating: 4.3 });
+    assert.deepEqual(res.body.data.reviews.map((r: any) => [r.comment, r.userName, r.product.name]), [
+        ['Newer', 'Asha', 'Rice'],
+        ['Older', 'Priya S.', 'Tea'],
+        ['Four stars', 'Asha', 'Rice']
+    ]);
+    assert.equal(res.body.data.reviews[0].product.image, 'https://cdn.example/chai.jpg');
+    assert.ok(!('userId' in res.body.data.reviews[0]));
+
+    // Older products store images as { src } objects; the API still returns a plain URL
+    await db.update(products).set({ image: [{ src: 'https://cdn.example/old.jpg' }] }).where(eq(products._id, rice));
+    const legacy = await api.get('/api/v1/review/featured');
+    assert.equal(legacy.body.data.reviews[0].product.image, 'https://cdn.example/old.jpg');
+
+    const one = await api.get('/api/v1/review/featured?limit=1');
+    assert.equal(one.body.data.reviews.length, 1);
+    assert.equal(one.body.data.stats.totalReviews, 4);
+});

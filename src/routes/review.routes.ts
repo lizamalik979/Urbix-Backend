@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
     addReview,
     getProductReviews,
+    getFeaturedReviews,
     getUserReview,
     deleteReview,
     mailActionReview,
@@ -20,6 +21,9 @@ router.route('/mail-action').get(mailActionReview).post(mailActionBody, mailActi
 
 // Public: approved reviews + rating breakdown (paginated)
 router.route('/product/:productId').get(getProductReviews);
+
+// Public: top approved 4-5 star reviews across all products + overall rating (homepage)
+router.route('/featured').get(getFeaturedReviews);
 
 // Buyer: own review & eligibility
 router.route('/my-review/:productId').get(authUser, getUserReview);
